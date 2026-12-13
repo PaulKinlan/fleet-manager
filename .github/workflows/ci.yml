@@ -64,7 +64,9 @@ jobs:
             tests/runner-host.test.sh \
             tests/milestone-branch.test.sh \
             tests/fleetd.test.sh \
-            tests/fleet-worker.test.sh; do
+            tests/fleet-worker.test.sh \
+            tests/muse-login-flow.test.sh \
+            tests/disk-pressure.test.sh; do
             echo "== $t"
             bash "$t"
           done

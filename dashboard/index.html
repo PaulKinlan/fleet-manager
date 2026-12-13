@@ -242,6 +242,7 @@ summary{cursor:pointer}
         <dt>mail</dt><dd>Messages sitting in this VM's inbox that no lane has picked up yet.</dd>
         <dt>reaped</dt><dd>Processes the reaper killed on this VM in the last 24h. Several kills on one VM means a runaway lane or browser.</dd>
         <dt>load</dt><dd>1-minute load average / vCPUs (the bar), plus memory in use. Amber over 45%, red over 75% — above that the reaper starts killing the biggest job.</dd>
+        <dt>disk</dt><dd>Home filesystem usage at the last watchdog check. The watchdog alerts at 90% or more. When cleanup history is available, this also shows space reclaimed by the last cleanup and in total.</dd>
         <dt>autopilot</dt><dd>On/off, and today's nudges used of the daily cap (<code>FLEET_AUTOPILOT_MAX_PER_DAY</code>). The hub runs no autopilot.</dd>
         <dt>hold</dt><dd>The VM's explicit hold: <code>off</code>, <code>no-new-work</code> (landing continues, no new beads) or <code>full</code> (nothing starts or lands). Hover for the reason and expiry. Set here; it expires.</dd>
       </dl>

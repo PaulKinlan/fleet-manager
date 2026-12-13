@@ -151,5 +151,14 @@ if [ "$FAIL" -gt 0 ]; then
     echo "  - $f"
   done
 fi
+mkdir -p "$ROOT/pnpm" "$ROOT/nvm"
+touch "$ROOT/pnpm/pnpm-lock.yaml" "$ROOT/pnpm/package-lock.json"
+echo '{"packageManager":"pnpm@10.28.0"}' > "$ROOT/pnpm/package.json"
+printf '#!/bin/sh\necho "$*" > invoked\n' > "$ROOT/nvm/pnpm"
+cp "$ROOT/nvm/pnpm" "$ROOT/nvm/node"
+chmod +x "$ROOT/nvm/"*
+ln -s "$ROOT/nvm/node" "$TEST_HOME/bin/node"
+( cd "$ROOT/pnpm" && bash "$FLEET_DEPS" )
+grep -Fxq 'install --frozen-lockfile --prefer-offline' "$ROOT/pnpm/invoked"
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

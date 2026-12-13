@@ -49,16 +49,45 @@ cmd_build() {
   local base="${1:-$BASE_VM}"
   valid_vm "$base"
   echo "snapshot-base: building golden base VM '$base'..."
-  if ! fleet_api "ls --json" 2>/dev/null | grep -q "\"$base\""; then
+  local inventory payload
+  inventory=$(fleet_api "ls --json")
+  if ! jq -e --arg n "$base" 'any(.vms[]; .vm_name==$n)' <<<"$inventory" >/dev/null; then
     fleet_api "new --name=$base" || die "failed to create base VM $base"
   fi
-  # Push fleet bundle and pre-bake toolchain (Node/nvm, Deno, pi, sdk-host) with --base-only
-  "$FLEET_BIN" sync "$base" || die "failed to sync fleet bundle to $base"
-  "$FLEET_BIN" sh "$base" "FLEET_BASE_SNAPSHOT=1 bash ~/fleet/remote/provision.sh --base-only" \
-    || echo "snapshot-base: note — remote/provision.sh finished or does not support --base-only; running default toolchain check"
-  "$FLEET_BIN" sh "$base" "rm -rf ~/.fleet/lanes/* ~/.fleet/spool/* ~/.fleet/tokens/* ~/.fleet/repo ~/.fleet/project /tmp/fleet-*"
-  echo "snapshot-base: base VM '$base' prepared and scrubbed of per-project state."
-  echo "snapshot-base: set FLEET_BASE_IMAGE=$base in ~/.fleet/local.conf to enable fast clones."
+  # Never run project sync on a clone source: it sends per-VM auth and project env.
+  payload=$(git -C "$FLEET_DIR" archive HEAD sdk-host/package.json sdk-host/package-lock.json | gzip | base64 -w0)
+  "$FLEET_BIN" sh "$base" 'set -eo pipefail
+    test ! -e ~/.fleet && test ! -e ~/.pi/agent/auth.json && test ! -e ~/.ssh/exe_dev_api || exit 1
+    test ! -d ~/fleet || test -f ~/.fleet-base-managed || exit 1
+    touch ~/.fleet-base-managed
+    mkdir -p ~/fleet ~/.local/bin ~/.deno/bin
+    if [ ! -s ~/.nvm/nvm.sh ]; then
+      curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null bash
+    fi
+    source ~/.nvm/nvm.sh
+    nvm install --lts
+    nvm alias default "lts/*"
+    node -e "require(\"node:sqlite\")"
+    for tool in node npm npx; do ln -sfn "$(command -v "$tool")" "$HOME/.local/bin/$tool"; done'
+  "$FLEET_BIN" sh "$base" "set -eo pipefail
+    echo '$payload' | base64 -d | tar xzf - -C ~/fleet
+    source ~/.nvm/nvm.sh
+    cd ~/fleet/sdk-host
+    npm ci --no-audit --no-fund
+    ln -sfn \"\$PWD/node_modules/.bin/pi\" ~/.local/bin/pi
+    ~/.local/bin/pi --version"
+  "$FLEET_BIN" sh "$base" "set -eo pipefail
+    temp=\$(mktemp -d)
+    curl -fsSL https://github.com/denoland/deno/releases/download/v${FLEET_DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip -o \"\$temp/deno.zip\"
+    unzip -oq \"\$temp/deno.zip\" -d \"\$temp\"
+    echo '${FLEET_DENO_SHA256}  '\"\$temp/deno\" | sha256sum -c -
+    install -m755 \"\$temp/deno\" ~/.deno/bin/deno
+    ln -sfn ~/.deno/bin/deno ~/.local/bin/deno
+    ~/.local/bin/deno --version
+    rm -f \"\$temp/deno.zip\" \"\$temp/deno\"
+    test ! -e ~/.fleet; test ! -e ~/.pi/agent/auth.json
+    touch ~/.fleet-base-ready"
+  echo "snapshot-base: toolchain prepared on '$base' (VM copy source)."
 }
 
 cmd_clone() {

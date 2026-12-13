@@ -21,6 +21,10 @@ if [ "$curr_vm" = "$HUB_VM" ] || [ "$P" = "fleet-manager" ]; then
 fi
 
 env_repo_dir=""
+if [ "$is_hub" = 0 ] && [ -f "$HOME/fleet/remote/disk-pressure.py" ]; then
+  nice -n 15 python3 "$HOME/fleet/remote/disk-pressure.py" --apply ||
+    echo "$(date -u +%FT%TZ) disk-pressure sweep failed" >> "$HOME/.fleet/provision-warnings"
+fi
 env_proj_dir=""
 if [ -f "$HOME/.fleet/env" ]; then
   env_rc=0

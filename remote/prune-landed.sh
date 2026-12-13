@@ -149,20 +149,28 @@ while read -r w b; do
   fi
   [[ "$inuse" == *" $w "* ]] && continue
   grep -qxF "$w" <<<"$cwds" && continue; grep -q "^$w/" <<<"$cwds" && continue
-  # Protect uncommitted tracked code modifications; untracked test/build scratch does not block cleanup of landed work
-  [ -z "$(git -C "$w" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
+  dirty=$(git -C "$w" status --porcelain 2>/dev/null) || continue
+  [ -z "$dirty" ] || continue
   # Under disk pressure (<3GiB free), prune landed worktrees immediately without 2h grace period
   free_k=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')
   if [ "${free_k:-0}" -ge 3145728 ]; then
     [ -n "$(find "$w" -maxdepth 2 -newermt '-2 hours' -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ] && continue
   fi
+  squash=0
   if [ -n "$b" ]; then
-    [ -z "$(git cherry "refs/remotes/origin/$D" "$b" 2>/dev/null | grep '^+')" ] || continue
+    patches=$(git cherry "refs/remotes/origin/$D" "$b" 2>/dev/null) || continue
+    if grep -q '^+' <<<"$patches"; then
+      # Squash landing: retire only the checkout. Retain the original commits on the branch.
+      [[ $is_hub = 0 && $b = fleet/* ]] || continue
+      tree=$(git merge-tree --write-tree "refs/remotes/origin/$D" "$b" 2>/dev/null) || continue
+      [ "$tree" = "$(git rev-parse "refs/remotes/origin/$D^{tree}")" ] || continue
+      squash=1
+    fi
   else
     git merge-base --is-ancestor "$(git -C "$w" rev-parse HEAD 2>/dev/null)" "refs/remotes/origin/$D" 2>/dev/null || continue
   fi
-  if git worktree remove --force "$w" 2>/dev/null; then
-    [ -n "$b" ] && git branch -D -q "$b" 2>/dev/null
+  if git worktree remove "$w" 2>/dev/null; then
+    [ "$squash" = 0 ] && [ -n "$b" ] && git branch -D -q "$b" 2>/dev/null
     removed=$((removed+1)); echo "$(date -u +%FT%TZ) removed landed worktree $w ${b:-(detached)}" >> "$HOME/.fleet/prune.log"
   fi
 done < <(git worktree list --porcelain | awk '/^worktree /{w=$2; b=""} /^branch /{b=substr($2,12)} /^$/{print w" "b}')

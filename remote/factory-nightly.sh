@@ -55,6 +55,10 @@ if [ -d "$HOME/agents/.git" ]; then
 fi
 FACTORY_REV=$(git -C "$HOME/agents" rev-parse --short HEAD 2>/dev/null || echo unknown)
 git -C "$PROJDIR" fetch -q origin
+if [ ! -d "$WT" ] && ! df -Pk "$HOME" | awk 'NR==2 {ok=($5+0 < 85)} END {exit !ok}'; then
+  echo "factory worktree paused: disk pressure" >&2
+  exit 0
+fi
 if [ -d "$WT" ]; then git -C "$WT" checkout -q --detach "refs/remotes/origin/$D" && git -C "$WT" clean -qfdx; else git -C "$PROJDIR" worktree add -q --detach "$WT" "refs/remotes/origin/$D"; fi
 sha=$(git -C "$WT" rev-parse --short HEAD)
 # Declare the target's visibility so lib/embargo.py does not fail-close on every finding.

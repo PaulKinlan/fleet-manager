@@ -56,6 +56,20 @@ function hostSessions(timeoutMs = 1500) {
 }
 const sh = (cmd, args, opts = {}) => new Promise((resolve) =>
   execFile(cmd, args, { timeout: 30000, maxBuffer: 16 << 20, ...opts }, (e, o) => resolve(e ? "" : String(o))));
+async function diskStatus() {
+  // Measure the filesystem holding Fleet's home directory, not necessarily /.
+  const df = await sh("df", ["-P", HOME], { timeout: 2000, env: { ...process.env, LC_ALL: "C" } });
+  const pct = Number(df.split("\n")[1]?.match(/^\s*.+?\s+\d+\s+\d+\s+-?\d+\s+(\d+)%\s+\S/)?.[1]);
+  let disk_pressure = null;
+  try {
+    const { at, reclaimedBytes, totalReclaimedBytes } = JSON.parse(readFileSync(join(HOME, ".fleet", "disk-pressure.json"), "utf8"));
+    if (typeof at === "string" && /^\d{4}-\d{2}-\d{2}T/.test(at) && Number.isFinite(Date.parse(at))
+      && [reclaimedBytes, totalReclaimedBytes].every((n) => Number.isFinite(n) && n >= 0)) {
+      disk_pressure = { at, reclaimedBytes, totalReclaimedBytes };
+    }
+  } catch {} // Optional cleanup history never substitutes for current df usage.
+  return { disk_used_pct: Number.isFinite(pct) ? pct : null, disk_pressure };
+}
 const readConf = (f) => Object.fromEntries(readFileSync(f, "utf8").split("\n").filter((l) => l.includes("="))
   .map((l) => { const i = l.indexOf("="); return [l.slice(0, i), l.slice(i + 1).replace(/^'|'$/g, "").replace(/^"|"$/g, "")]; }));
 
@@ -282,7 +296,7 @@ export async function status({ vm = "fleet-manager", intercomCli } = {}) {
       if (ERR_RE.test(msg)) { e.quota_like++; e.sample = msg.slice(0, 240); } else if (!e.sample) e.sample = msg.slice(0, 240);
     }
   }
-  const df = (await sh("df", ["-P", HOME])).split("\n")[1]?.split(/\s+/) || [];
+  const disk = await diskStatus();
   let tools = null;
   try {
     const script = 'for t in node npm npx git; do p=$(PATH=/usr/bin:/bin command -v "$t" 2>/dev/null); ' +
@@ -317,7 +331,7 @@ export async function status({ vm = "fleet-manager", intercomCli } = {}) {
   return {
     vm, at: new Date().toISOString(), project, autopilot, work_source, beads_off: beadsOff, sdk, lanes, beads, errors, reaper, tools,
     pending: { count: pend.length, oldest_min: pend.length ? Math.round((now - Math.min(...pend.map((p) => Date.parse(p.at)))) / 60000) : 0, lanes: [...new Set(pend.map((p) => p.to))] },
-    host: { load1: loadavg()[0], cpus: cpus().length, mem_used_pct: Math.round(100 * (1 - freemem() / totalmem())), disk_used_pct: parseInt(df[4] || "0"), heavy_held: heavyHeld() },
+    host: { load1: loadavg()[0], cpus: cpus().length, mem_used_pct: Math.round(100 * (1 - freemem() / totalmem())), ...disk, heavy_held: heavyHeld() },
     // TOOLING REVISION (fleet-crng). A VM can run a stale ~/fleet for a day and nothing reports it: on
     // 2026-10-11 every project VM had remote/lanes.sh 258 lines against main's 442, and the guard that
     // stops a lane wedging itself on `lanes.sh tail` was on NO VM - which is exactly how mwg-train's coord

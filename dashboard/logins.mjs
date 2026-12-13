@@ -20,7 +20,11 @@ const PI_AUTH = join(HOME, ".pi", "agent", "auth.json");
 const HELPER = join(HOME, "fleet", "bin", "claude-login-flow.py");
 // openai-codex and antigravity: pi's own OAuth, driven by the same code pi's /login runs (Paul, 2026-10-14).
 const PI_HELPER = join(HOME, "fleet", "remote", "pi-login-flow.mjs");
-export const RENEWABLE = ["claude", "openai-codex"];   // antigravity removed 2026-11-14 (account disabled)
+// muse: the Meta device-code login behind `muse serve` (remote/muse-login-flow.mjs).
+const MUSE_HELPER = join(HOME, "fleet", "remote", "muse-login-flow.mjs");
+const MUSE_AUTH = join(HOME, ".config", "muse", "auth.json");
+const MUSE_RECORD = join(HOME, ".fleet", "muse-login.json");
+export const RENEWABLE = ["claude", "openai-codex", "muse"];   // antigravity removed 2026-11-14 (account disabled)
 const BROKER = join(HOME, "fleet", "remote", "auth-broker.sh");
 
 const readJson = (f, d) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch { return d; } };
@@ -72,6 +76,14 @@ export function status() {
         : "expired on the hub; the broker retries every 15 min",
       needs_login: stomped || exp < now - 30 * 60e3 };
   }
+  // Muse: no expiry and no refresh token; "alive" is what the last real test turn said (remote/muse-fresh.sh).
+  const md = readJson(MUSE_AUTH, null), rec = readJson(MUSE_RECORD, null);
+  const hasTok = !!(md && (md.access_token || md.providers?.meta?.access_token));
+  const age = rec?.at ? Math.round((now - Date.parse(rec.at)) / 60000) : null;
+  out.providers.muse = { present: hasTok, has_token: hasTok, ok: hasTok && !!rec?.ok, expires_min: null, checked_min: age,
+    detail: !hasTok ? "not logged in on the hub" : !rec ? "logged in; not tested yet"
+      : rec.ok ? `test turn worked ${age} min ago; the broker shares it with the VMs` : `last test failed ${age} min ago: ${String(rec.detail || "").slice(0, 160)}`,
+    needs_login: !hasTok || (rec && !rec.ok) };
   return out;
 }
 
@@ -83,14 +95,18 @@ export function start(provider = "claude") {
   const cur = flowState();
   if (["starting", "waiting_code", "waiting_device", "exchanging"].includes(cur.state)) {
     const same = alive(Number(cur.pid || 0)) || Date.now() - Number(cur.at || 0) * 1000 < 3000;
-    if (same) return { ok: true, already: true, flow: cur };
+    if (same && (cur.provider || "claude") === provider) return { ok: true, already: true, flow: cur };
+    // A different provider's flow is still open: say so instead of handing back the wrong login (2026-12-13).
+    if (same) return { ok: false, error: `a ${cur.provider || "claude"} login is still in progress; finish or cancel it first` };
   }
   mkdirSync(DIR, { recursive: true });
   try { unlinkSync(join(DIR, "code.txt")); } catch {}
   writeFileSync(join(DIR, "state.json"), JSON.stringify({ state: "starting", provider, at: Date.now() / 1000, url: null }));
   // Its own log file, so a failure to start is visible rather than swallowed by stdio:"ignore".
   const out = openSync(join(DIR, "helper.log"), "a");
-  const child = provider === "claude"
+  const child = provider === "muse"
+    ? spawn(process.execPath, [MUSE_HELPER, "--dir", DIR, "--total-timeout", "1800"], { detached: true, stdio: ["ignore", out, out], cwd: HOME })
+    : provider === "claude"
     ? spawn("python3", [HELPER, "--dir", DIR, "--unused-code-timeout", "900", "--total-timeout", "1800"],
       { detached: true, stdio: ["ignore", out, out], cwd: HOME })
     : spawn(process.execPath, [PI_HELPER, "--provider", provider, "--dir", DIR, "--unused-code-timeout", "900", "--total-timeout", "1800"],
@@ -121,6 +137,7 @@ export function cancel() {
   if (Number(cur.pid || 0) && alive(Number(cur.pid))) { try { process.kill(Number(cur.pid), "SIGTERM"); } catch {} }
   execFile("pkill", ["-f", "bin/claude-login-flow.py"], () => {});
   execFile("pkill", ["-f", "remote/pi-login-flow.mjs"], () => {});
+  execFile("pkill", ["-f", "remote/muse-login-flow.mjs"], () => {});
   mkdirSync(DIR, { recursive: true });
   writeFileSync(join(DIR, "state.json"), JSON.stringify({ state: "cancelled", provider: cur.provider || null, at: Date.now() / 1000, url: null }));
   return { ok: true };

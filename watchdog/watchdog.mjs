@@ -582,10 +582,10 @@ async function checkVm(vm) {
   }
   // fleet-uzbm: disk alert dedup with hysteresis clearing and worsening escalation
   const diskPct = s.host?.disk_used_pct;
-  if (diskPct != null && Number.isFinite(diskPct)) {
-    const diskKey = `disk:${vm}`;
-    const prevDisk = state.alerts[diskKey];
-    if (diskPct > 85) {
+  const diskKey = `disk:${vm}`;
+  const prevDisk = state.alerts[diskKey];
+  if (Number.isFinite(diskPct)) {
+    if (diskPct >= 90) {
       let worsening = false;
       let worsenReason = "";
       // Initialize or migrate baseline for legacy state without last_pct (P1/P2 review findings)
@@ -594,7 +594,7 @@ async function checkVm(vm) {
         if (diskPct >= 95 && prev < 95) {
           worsening = true;
           worsenReason = `CRITICAL: reached ${diskPct}% (was ${prev}%)`;
-        } else if (diskPct >= 90 && prev < 90) {
+        } else if (prev < 90) {
           worsening = true;
           worsenReason = `escalated to ${diskPct}% (was ${prev}%)`;
         } else if (diskPct >= prev + 5) {
@@ -612,9 +612,12 @@ async function checkVm(vm) {
     } else if (diskPct <= 80) {
       delete state.alerts[diskKey];
     } else if (prevDisk) {
-      // In hysteresis zone (81-85%): keep armed so transient dips don't flap
+      // In hysteresis zone (81-89%): keep state so transient dips don't flap.
       prevDisk.seen = now;
     }
+  } else if (prevDisk) {
+    // A failed measurement is not evidence the disk recovered.
+    prevDisk.seen = now;
   }
   // 9) TOOLING DRIFT (fleet-crng). Every project VM ran a stale ~/fleet and NOTHING reported it: measured
   // 2026-10-11, remote/lanes.sh was 258 lines on the VMs against 442 on main, and the guard that stops a lane

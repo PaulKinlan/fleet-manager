@@ -13,6 +13,19 @@
 set -uo pipefail
 top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$PWD; cd "$top"
 [ -f package.json ] || exit 0
+# Never generate npm lockfiles in pnpm workspaces. Systemd may see only
+# /usr/bin/node (a symlink into nvm), not its sibling package manager.
+if [ -f pnpm-lock.yaml ] || grep -Eq '"packageManager"[[:space:]]*:[[:space:]]*"pnpm@' package.json; then
+  [ -f pnpm-lock.yaml ] || { echo 'fleet-deps: missing pnpm-lock.yaml' >&2; exit 1; }
+  node_bin=$(readlink -f "$(command -v node)") || exit 1
+  export PATH="${node_bin%/*}:$PATH"
+  command -v pnpm >/dev/null || { echo 'fleet-deps: pnpm unavailable' >&2; exit 1; }
+  if [ -d node_modules ] && [ ! -f node_modules/.modules.yaml ]; then
+    echo 'fleet-deps: leaving existing non-pnpm install untouched' >&2
+    exit 0
+  fi
+  exec pnpm install --frozen-lockfile --prefer-offline
+fi
 lock=""; for f in package-lock.json npm-shrinkwrap.json; do [ -f "$f" ] && lock=$f && break; done
 if [ -z "$lock" ]; then [ -d node_modules ] && exit 0; exec npm install --no-audit --no-fund --prefer-offline; fi   # no lockfile: nothing to key on
 S="$HOME/.cache/fleet-deps"; mkdir -p "$S"

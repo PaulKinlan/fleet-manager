@@ -464,7 +464,7 @@ if diag:
   # instead; provisioning may only generate the machine-state layout.
   local active_rel=""
   case "$active_hdir" in "$pdir"/*) active_rel="${active_hdir#"$pdir"/}" ;; esac
-  if [ -d "$pdir/.beads" ] && command -v bd >/dev/null 2>&1; then
+  if [ "${FLEET_BEADS:-on}" != off ] && [ -d "$pdir/.beads" ] && command -v bd >/dev/null 2>&1; then
     if [ -z "$active_rel" ] || [ -z "$(git -C "$pdir" ls-files -- "$active_rel" 2>/dev/null)" ]; then
       ( cd "$pdir" && timeout 30 bd hooks install >/dev/null 2>&1 ) || true
     fi
@@ -838,6 +838,8 @@ fi
 # Uses --setup-exclude --skip-agents --skip-hooks, scopes excludes to beads paths,
 # preserves user-authored edits to .gitignore/AGENTS.md/CLAUDE.md, and rescues unpushed commits before reset.
 setup_canonical_beads() {
+  # Disabled is not local-only: even a status probe can trigger backup and reinitialization.
+  [ "${FLEET_BEADS:-on}" != off ] || return 0
   local pdir="${1:-}"
   # FLEET_BEADS_SYNC (fleet.conf; Paul, 2026-12-12): "local" keeps the PROJECT's beads DB on this VM only. Its Dolt
   # remote used to be the project's own GitHub repo (refs/dolt/data, pushed after every bead edit), and on repos

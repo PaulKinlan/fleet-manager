@@ -154,18 +154,18 @@ in_state=$(jq -r '.alerts["outofwork:test-hub"] // empty' "$TEST_DIR/home/.fleet
 [ -z "$in_state" ] && pass "5d alert state clears when work appears" || fail "5d alert state not cleared: $in_state"
 
 echo "6. disk alert dedup, worsening escalation, and hysteresis (fleet-uzbm)"
-# 6a: initial disk alert fires at 86%
-echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":86,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
+# 6a: initial disk alert fires at 90%
+echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":90,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
 run_wd >/dev/null
 d_new=$(jq -r '.alerts[] | select(.key=="disk:test-hub") | .new' "$TEST_DIR/home/.fleet/watchdog/latest.json")
-[ "$d_new" = "true" ] && pass "6a initial disk alert fires when > 85%" || fail "6a initial alert did not fire"
+[ "$d_new" = "true" ] && pass "6a initial disk alert fires when >= 90%" || fail "6a initial alert did not fire"
 
-# 6b: worsening disk reading escalates inside dedup window (86 -> 92%)
-echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":92,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
+# 6b: worsening disk reading escalates inside dedup window (90 -> 95%)
+echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":95,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
 run_wd >/dev/null
 d_worsen=$(jq -r '.alerts[] | select(.key=="disk:test-hub") | .text' "$TEST_DIR/home/.fleet/watchdog/latest.json")
 d_w_new=$(jq -r '.alerts[] | select(.key=="disk:test-hub") | .new' "$TEST_DIR/home/.fleet/watchdog/latest.json")
-[ "$d_w_new" = "true" ] && [[ "$d_worsen" =~ WORSENED.*92%.*86% ]] && pass "6b worsening reading escalates inside dedup window" || fail "6b worsening reading did not escalate: $d_worsen"
+[ "$d_w_new" = "true" ] && [[ "$d_worsen" =~ WORSENED.*95%.*90% ]] && pass "6b worsening reading escalates inside dedup window" || fail "6b worsening reading did not escalate: $d_worsen"
 
 # 6c: legacy pre-commit state without last_pct migrates baseline and escalates (P1 review finding)
 # Set pre-commit state with no last_pct field
@@ -196,7 +196,7 @@ echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"
 run_wd >/dev/null
 in_state=$(jq -r '.alerts["disk:test-hub"] | .seen != null' "$TEST_DIR/home/.fleet/watchdog/state.json")
 latest_d=$(jq -c '.alerts[] | select(.key=="disk:test-hub")' "$TEST_DIR/home/.fleet/watchdog/latest.json")
-[ "$in_state" = "true" ] && [ -z "$latest_d" ] && pass "6f hysteresis zone (81-85%) preserves state without flapping" || fail "6f hysteresis flapping"
+[ "$in_state" = "true" ] && [ -z "$latest_d" ] && pass "6f hysteresis zone (81-89%) preserves state without flapping" || fail "6f hysteresis flapping"
 
 # 6g: disk clears below 80% (78%)
 echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":78,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
@@ -205,10 +205,10 @@ in_state=$(jq -r '.alerts["disk:test-hub"] // empty' "$TEST_DIR/home/.fleet/watc
 [ -z "$in_state" ] && pass "6g disk alert clears when usage drops to <= 80%" || fail "6g disk alert did not clear: $in_state"
 
 # 6h: re-crossing after clear fires fresh alert
-echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":86,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
+echo '{"vm":"test-hub","autopilot":"on","lanes":[],"beads":{"in_flight":[{"id":"w1"}],"in_review":[],"ready_unassigned":1,"ready_noauto":0,"merge_queue":[],"stages":{"working":1}},"host":{"disk_used_pct":90,"load1":0.5,"cpus":2}}' > "$TEST_DIR/status.json"
 run_wd >/dev/null
 d_new=$(jq -r '.alerts[] | select(.key=="disk:test-hub") | .new' "$TEST_DIR/home/.fleet/watchdog/latest.json")
-[ "$d_new" = "true" ] && pass "6h re-crossing above 85% alerts fresh" || fail "6h re-crossing did not alert"
+[ "$d_new" = "true" ] && pass "6h re-crossing at 90% alerts fresh" || fail "6h re-crossing did not alert"
 
 echo "7. hung lane detection and fresh session recovery (fleet-omee)"
 # 7a: hung lane with busy:true, current turn running 75 min (turn_age_min: 75) but fresh event (2 min) triggers fresh session
@@ -487,6 +487,7 @@ k=$(drift_key)
 # themselves be assertions that cannot fail.
 mkdir -p "$TEST_DIR/mut/watchdog" "$TEST_DIR/mut/remote"
 cp "$HERE/watchdog/watchdog.mjs" "$TEST_DIR/mut/watchdog/mutant.mjs"
+cp "$HERE/watchdog/pool-scale.mjs" "$TEST_DIR/mut/watchdog/pool-scale.mjs"
 cp "$HERE/remote/prompt-guard.mjs" "$TEST_DIR/mut/remote/prompt-guard.mjs"
 sed -i.bak 's/> 7 \* 24 \* 60/> 3650 * 24 * 60/' "$TEST_DIR/mut/watchdog/mutant.mjs" && rm -f "$TEST_DIR/mut/watchdog/mutant.mjs.bak"
 if grep -q '3650 \* 24 \* 60' "$TEST_DIR/mut/watchdog/mutant.mjs"; then
@@ -569,7 +570,7 @@ real_end=$(printf '%s\n' "$prompt" | grep -c '\[REPORTED-DATA-END\]')
 forged_end=$(printf '%s\n' "$prompt" | grep -c '\[REPORTED-DATA_')
 [ "$real_end" = "1" ] && [ "$forged_end" -ge 1 ] && pass "29e one real closing marker, and the payload's forged marker is neutralised" || fail "29e block markers are wrong (real=$real_end neutralised=$forged_end): $prompt"
 after=$(printf '%s\n' "$prompt" | awk '/\[REPORTED-DATA-END\]/{f=1;next} f')
-case "$after" in *'Mention it to him'*) pass "29f the watchdog's own instruction sits OUTSIDE the block" ;; *) fail "29f the instruction is missing or inside the block: $after" ;; esac
+case "$after" in 'Mention it on chat in one short message.'*) pass "29f the watchdog's own instruction sits OUTSIDE the block" ;; *) fail "29f the instruction is missing or inside the block: $after" ;; esac
 case "$prompt" in *'[DATA: "breakout"]'*) fail "29g an un-disarmed forged fence reached the hub prompt: $prompt" ;; *) pass "29g the aggregate sanitize still disarms forged fences in the prompt (no-regression pin: passes on both revisions)" ;; esac
 
 # 29h: the sample is BOUNDED as well as fenced - 1500 chars of reported text must not become 1500 chars of alert

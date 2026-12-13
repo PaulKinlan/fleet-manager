@@ -66,6 +66,10 @@ fi
 if [ -z "${MODEL:-}" ]; then
   MODEL=$(cat "$LD/$lane.model" 2>/dev/null)
   model_allowed "${MODEL:-x/x}" || MODEL=""
+  # A reused reviewer lane may have a sticky pick from a different assignment.
+  if [[ ${ROLE:-} = reviewer && -n ${FLEET_IMPL_MODEL:-} && ${MODEL%%/*} = "${FLEET_IMPL_MODEL%%/*}" ]]; then
+    MODEL=""
+  fi
   # A strictly pinned role (FLEET_ROTATION_PIN_STRICT) re-picks on every start, so it returns to its first choice
   # once a cooldown that moved it has passed.
   case " ${FLEET_ROTATION_PIN_STRICT:-} " in *" ${ROLE:-} "*) MODEL="";; esac

@@ -71,6 +71,7 @@ remote/disk-hygiene-health.sh	disk-hygiene-health
 remote/hub-setup.sh	hub-setup disk-hygiene-health
 remote/hub-tick.sh	hub-tick disk-hygiene-health
 remote/sync-canonical.sh	sync-canonical disk-hygiene-health
+remote/disk-pressure.py	disk-pressure
 remote/lane-host.mjs	lane-host-guard lane-host-turns lane-host-turns-behavioural lane-record
 remote/auth-broker.sh	auth-broker
 remote/pick-model.sh	lanes pick-model-crossfamily subagent-cooldown quota-horizon
@@ -83,6 +84,7 @@ remote/pi-config.sh	hub-setup
 tests/lib/fake-muse-host.mjs	muse
 tests/muse-live.sh	muse
 remote/muse-fresh.sh	muse
+remote/muse-login-flow.mjs	muse-login-flow
 remote/review-cadence.sh	review-cadence
 remote/factory-nightly.sh	factory-nightly-path factory-nightly-pins tool-pins
 remote/headless-lanes.sh	tool-pins

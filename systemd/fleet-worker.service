@@ -7,7 +7,7 @@ User=@USER@
 Environment=FLEET_VM=@VM@
 Environment=HOME=@HOME@
 Environment=PATH=@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
-EnvironmentFile=-@HOME@/.fleet/env
+Environment=FLEET_HUB=@HUB@
 ExecStart=@NODE@ @HOME@/fleet/fleetd/worker.mjs
 Restart=always
 RestartSec=5

@@ -84,5 +84,16 @@ refusals_after=$(grep -c 'refused' "$log" 2>/dev/null || true)
 [ "$refusals_before" = "$refusals_after" ] && ok "4f a plain name appends no refusal record (the refusal is evidence, not noise)" || bad "4f no refusal record for a plain name" "$refusals_before -> $refusals_after"
 
 echo
+echo "5. disabled Beads never probes or moves an existing database"
+if (
+  set -e
+  fixture=$(mktemp -d "$HOME/beads-off.XXXXXX")
+  mkdir -p "$fixture/.git" "$fixture/.beads"
+  echo preserved > "$fixture/.beads/sentinel"
+  source <(sed -n '/^setup_canonical_beads() {/,/^}/p' "$PROV")
+  timeout() { touch "$fixture/probed"; return 1; }
+  FLEET_BEADS=off setup_canonical_beads "$fixture" project || exit 1
+  test ! -e "$fixture/probed" && grep -qx preserved "$fixture/.beads/sentinel"
+); then ok "5a Beads off leaves project data alone"; else bad "5a disabled Beads touched the checkout"; fi
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ]

@@ -921,7 +921,7 @@ has "$out" "fleet-ccfq" "21b the refusal names the rule"
 [ -e "$HOME/.fleet/lanes/rev-ccfq1.conf" ] && bad "21c nothing written" "" || ok "21c no lane config written"
 [ -e "$HOME/worktrees/fleet-manager-rev-ccfq1" ] && bad "21d no worktree cut" "" || ok "21d no worktree cut"
 
-echo "22. empty reviewer model + known implementer -> pick resolves cross-family and pins it in the conf"
+echo "22. reviewer probe verifies availability without pinning the runtime model"
 cat > "$HOME/bin/pick-stub" <<'S'
 #!/usr/bin/env bash
 [ "$1" = reviewer ] || exit 1
@@ -933,7 +933,10 @@ conf=$(cat "$HOME/.fleet/lanes/rev-ccfq2.conf" 2>/dev/null)
 has "$conf" "MODEL=''" "22a MODEL stays empty (rotation/cooldown/failover semantics live in run-lane, review round-1 P2)"
 has "$conf" "IMPL_MODEL=zai/glm-5.3-flash" "22b the implementer's model is recorded for later re-picks"
 has "$conf" "ROLE=reviewer" "22c and the role is still recorded"
-prep=$(timeout 120 env FLEET_PREPARE_JSON=1 bash "$HERE/remote/run-lane.sh" rev-ccfq2 2>/dev/null)
+[ ! -e "$HOME/.fleet/lanes/rev-ccfq2.model" ] && ok "22c2 no probe pointer" || bad "22c2 probe leaked to runtime" ""
+echo 'zai/glm-5.3-flash' > "$HOME/.fleet/lanes/rev-ccfq2.model"
+echo '{"zai/glm-5.3-flash":1000000,"kimi/k3.1-pro":1000000}' > "$HOME/.fleet/model-windows.json"
+prep=$(timeout 120 env FLEET_PICK_MODEL_OVERRIDE="$HOME/bin/pick-stub" FLEET_PREPARE_JSON=1 bash "$HERE/remote/run-lane.sh" rev-ccfq2 2>/dev/null)
 model_in_prep=$(jq -r '.model // empty' <<<"$prep" 2>/dev/null)
 [ "$model_in_prep" = "kimi/k3.1-pro" ] && ok "22d run-lane resolves the reviewer through the guarded pick on start" || bad "22d run-lane resolved model" "got [$model_in_prep]"
 

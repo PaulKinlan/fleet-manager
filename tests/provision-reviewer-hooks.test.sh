@@ -6,6 +6,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(mktemp -d); trap 'rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT/home/fleet/bin" "$ROOT/home/fleet/remote" "$ROOT/bin"
 export HOME="$ROOT/home" PATH="$ROOT/bin:$PATH" HOOK_LOG="$ROOT/hook-calls" HOOK_INSTALL_LOG="$ROOT/hook-installs"
+export FLEET_BEADS=on
 ln -s "$HERE/bin/fleet-hook-role-guard.sh" "$HOME/fleet/bin/fleet-hook-role-guard.sh"
 ln -s "$HERE/remote/install-hook-role-guard.py" "$HOME/fleet/remote/install-hook-role-guard.py"
 cat > "$ROOT/bin/bd" <<'BD'
@@ -57,8 +58,20 @@ PROJECT
   if [ "$layout" = tracked ]; then
     mkdir -p "$repo/.beads/hooks"
     git -C "$repo" config core.hooksPath .beads/hooks
-    cp "$HERE/.beads/hooks/post-checkout" "$repo/.beads/hooks/post-checkout"
-    chmod +x "$repo/.beads/hooks/post-checkout"
+    # Model a consuming repo with committed hooks, independent of the hub's ignored state.
+    for name in post-checkout post-merge pre-commit pre-push prepare-commit-msg; do
+      cat > "$repo/.beads/hooks/$name" <<'HOOK'
+#!/bin/sh
+# fleet hook role guard (shared shell source)
+if [ -r "$HOME/fleet/bin/fleet-hook-role-guard.sh" ]; then
+  . "$HOME/fleet/bin/fleet-hook-role-guard.sh"
+fi
+# --- BEGIN BEADS INTEGRATION v1.3.0 ---
+bd hooks run "${0##*/}" "$@" || exit $?
+# --- END BEADS INTEGRATION v1.3.0 ---
+HOOK
+      chmod +x "$repo/.beads/hooks/$name"
+    done
   fi
   printf 'seed\n' > "$repo/seed"
   git -C "$repo" add -A
@@ -104,15 +117,18 @@ PROJECT
   [ "$before_bytes" = "$after_bytes" ] && ok "$layout repeated provision is byte-idempotent" || bad "$layout repeated provision rewrote hook"
   if [ "$layout" = tracked ]; then
     [ -z "$(git -C "$repo" status --porcelain)" ] && ok "tracked hook stays clean across provision" || bad "tracked hook dirtied by provision"
+    for name in post-checkout post-merge pre-commit pre-push prepare-commit-msg; do
+      header=$(git -C "$repo" show "HEAD:.beads/hooks/$name" | sed -n '2,5p')
+      [ "$header" = "$machine_header" ] && ok "tracked $name shares the generated prelude" || bad "tracked $name diverged from generated prelude"
+    done
   fi
 done
 
-# All five committed hub hooks source the same guard; Beads owns everything below
-# the managed marker. One role predicate lives only in bin/fleet-hook-role-guard.sh.
-for name in post-checkout post-merge pre-commit pre-push prepare-commit-msg; do
-  header=$(sed -n '2,5p' "$HERE/.beads/hooks/$name")
-  [ "$header" = "$machine_header" ] && ok "tracked $name shares the generated prelude" || bad "tracked $name diverged from generated prelude"
-done
+git init -q -b main "$ROOT/disabled"
+mkdir -p "$ROOT/disabled/.beads"
+: > "$HOOK_INSTALL_LOG"
+FLEET_BEADS=off provision "$ROOT/disabled"
+[ ! -s "$HOOK_INSTALL_LOG" ] && ok "disabled VM skips bd hooks install even with existing data" || bad "disabled VM installed Beads hooks"
 
 printf 'provision reviewer hooks: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

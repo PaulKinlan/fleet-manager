@@ -223,14 +223,30 @@ const COL_HELP = {
   mail: "Messages waiting in this VM's inbox that no lane has picked up yet.",
   reaped: "Processes killed by the reaper in the last 24h. Several on one VM means a runaway lane or browser.",
   load: "1-minute load average over vCPUs, plus memory in use. Amber over 45%, red over 75% — above that the reaper kills the biggest job.",
+  disk: "Space used on the VM's home filesystem at the last watchdog check. Warns at 90% or more. Cleanup totals appear when available.",
   autopilot: "Autopilot nudges used today / the daily cap. Off means an idle coord is never nudged on this VM.",
   hold: "Explicit hold on this VM: off, no-new-work (landing continues) or full (nothing starts or lands). Hover the select for the reason and expiry.",
 };
+function diskCell(host) {
+  const pct = host?.disk_used_pct;
+  const usage = !Number.isFinite(pct) ? '<span class="mut">Unknown</span>'
+    : pct >= 90 ? `<strong class="bad">${pct}% full</strong>` : `${pct}%`;
+  const cleanup = host?.disk_pressure;
+  if (!cleanup) return usage;
+  const size = (bytes) => {
+    let value = bytes;
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+    return `${Number(value.toFixed(1))} ${units[unit]}`;
+  };
+  return `${usage}<div class="mut small" title="${esc(`Last cleanup: ${cleanup.at}`)}">${size(cleanup.reclaimedBytes)} reclaimed · ${size(cleanup.totalReclaimedBytes)} total</div>`;
+}
 function renderFleet() {
   const wd = Object.fromEntries((W?.latest?.vms || []).map((v) => [v.vm, v]));
   const th = (label, cls, help) => `<th class="${cls}" title="${esc(help)}">${esc(label)}</th>`;
   const STAGE_ORDER = ["backlog", "working", "review", "to_land", "blocked", "parked"];
-  $("#fleet").innerHTML = `<table><thead><tr>${th("VM", "", COL_HELP.vm)}${th("lanes", "", COL_HELP.lanes)}${STAGE_ORDER.map((k) => th(STAGE_LABEL[k], "n", STAGE_HELP[k])).join("")}${th("mail", "n", COL_HELP.mail)}${th("reaped", "n", COL_HELP.reaped)}${th("load", "", COL_HELP.load)}${th("autopilot", "", COL_HELP.autopilot)}${th("hold", "", COL_HELP.hold)}</tr></thead><tbody>` +
+  $("#fleet").innerHTML = `<table><thead><tr>${th("VM", "", COL_HELP.vm)}${th("lanes", "", COL_HELP.lanes)}${STAGE_ORDER.map((k) => th(STAGE_LABEL[k], "n", STAGE_HELP[k])).join("")}${th("mail", "n", COL_HELP.mail)}${th("reaped", "n", COL_HELP.reaped)}${th("load", "", COL_HELP.load)}${th("disk", "", COL_HELP.disk)}${th("autopilot", "", COL_HELP.autopilot)}${th("hold", "", COL_HELP.hold)}</tr></thead><tbody>` +
     O.vms.map((v) => {
       const w = wd[v.vm] || {}, hst = w.host;
       const lanes = (w.lanes || []).map((l) => `<button type="button" class="pill lane-insp" data-vm="${esc(v.vm)}" data-lane="${esc(l.lane)}" title="${esc(`Click to inspect · ${l.intercom || "?"} · idle ${l.last_event_min ?? "?"} min${l.busy ? " · running a command" : ""}${l.stuck ? " · STUCK: " + l.stuck : ""}`)}"><span class="dot ${laneDot(l)}"></span>${esc(l.lane)} <span class="mut">${l.last_event_min ?? "?"}m</span></button>`).join("") || `<span class="bad">unreachable</span>`;
@@ -242,7 +258,7 @@ function renderFleet() {
           return cell("backlog") + cell("working") + cell("review")
             + `<td class="n ${q > 3 ? "warn" : ""}"><a href="/merge-queue" title="${w.stages ? `${st.to_land || 0} bead(s) labelled merge-queue + ${w.unlanded_branches || 0} fleet/* branch(es) with unlanded commits and no queued bead` : ""}">${q}</a></td>`
             + cell("blocked", "mut") + cell("parked", "mut"); })()}<td class="n ${v.health.pending ? "warn" : ""}">${v.health.pending ?? "–"}</td><td class="n ${w.reaped_24h ? "warn" : ""}">${w.reaped_24h ?? "–"}</td>
-        <td title="${hst ? `load ${hst.load1.toFixed(1)} on ${hst.cpus} CPUs · mem ${hst.mem_used_pct}% · disk ${hst.disk_used_pct}%` : ""}">${hst ? `<div class="bar"><i style="width:${loadPct}%;background:${loadPct > 75 ? "var(--bad)" : loadPct > 45 ? "var(--warn)" : "var(--ok)"}"></i></div><span class="mut small">${hst.load1.toFixed(1)}/${hst.cpus} · ${hst.mem_used_pct}% mem</span>` : ""}</td><td>${ap}</td><td>${v.vm === HUB ? "" : `<select class="hold" data-vm="${esc(v.vm)}" title="${esc(w.hold?.reason || "")}${w.hold?.until ? " · until " + esc(w.hold.until.slice(11, 16)) : ""}">${["off", "no-new-work", "full"].map((m) => `<option ${((w.hold?.mode) || "off") === m ? "selected" : ""}>${m}</option>`).join("")}</select>`}</td></tr>`;
+        <td title="${hst ? `load ${hst.load1.toFixed(1)} on ${hst.cpus} CPUs · mem ${hst.mem_used_pct}%` : ""}">${hst ? `<div class="bar"><i style="width:${loadPct}%;background:${loadPct > 75 ? "var(--bad)" : loadPct > 45 ? "var(--warn)" : "var(--ok)"}"></i></div><span class="mut small">${hst.load1.toFixed(1)}/${hst.cpus} · ${hst.mem_used_pct}% mem</span>` : ""}</td><td>${diskCell(hst)}</td><td>${ap}</td><td>${v.vm === HUB ? "" : `<select class="hold" data-vm="${esc(v.vm)}" title="${esc(w.hold?.reason || "")}${w.hold?.until ? " · until " + esc(w.hold.until.slice(11, 16)) : ""}">${["off", "no-new-work", "full"].map((m) => `<option ${((w.hold?.mode) || "off") === m ? "selected" : ""}>${m}</option>`).join("")}</select>`}</td></tr>`;
     }).join("") + "</tbody></table>";
   $$(".lane-insp", $("#fleet")).forEach((b) => (b.onclick = () => v2.openRunInspector(b.dataset.vm, b.dataset.lane)));
   $$(".hold").forEach((sel) => (sel.onchange = async () => {
@@ -769,8 +785,10 @@ async function loadLogins() {
 function renderLogins() {
   if (!LOG) return;
   const p = LOG.providers || {};
-  const order = ["claude", "openai-codex"];   // antigravity removed 2026-11-14 (account disabled)
+  const order = ["claude", "openai-codex", "muse"];   // antigravity removed 2026-11-14 (account disabled); muse added 2026-12-13
   const badge = (v) => !v || !v.present ? '<span class="dot"></span> <span class="mut">not logged in</span>'
+    : v.expires_min == null && v.ok ? `<span class="dot ok"></span> <span class="ok">live</span> <span class="mut small">no expiry</span>`
+    : v.expires_min == null && v.checked_min != null ? `<span class="dot bad"></span> <span class="bad">failing</span>`
     : v.expires_min == null ? `<span class="dot warn"></span> <span class="warn">no expiry recorded</span>`
     : v.ok ? `<span class="dot ok"></span> <span class="ok">live</span> <span class="mut small">${v.expires_min} min left</span>`
     : `<span class="dot bad"></span> <span class="bad">expired</span> <span class="mut small">${Math.abs(v.expires_min)} min ago</span>`;
@@ -815,6 +833,8 @@ const LOGIN_COPY = {
   claude: { name: "Claude", steps: ["Open the link below — it signs in as <b>you</b>, in your browser.", "After approving, the page shows a code. Paste it here."], paste: "paste the code from the browser" },
   "openai-codex": { name: "ChatGPT (Codex)", device: ["Open the link below and sign in to ChatGPT as <b>you</b>.", "Enter the code shown here. Nothing to paste back — this finishes by itself."],
     steps: ["Open the link below and sign in to ChatGPT as <b>you</b>.", "Your browser then fails to load a <code>http://localhost:1455/…</code> page. That is expected: copy that whole address and paste it here."], paste: "paste the http://localhost:1455/auth/callback?… address" },
+  muse: { name: "Muse (Meta)", device: ["Open the link below and sign in with your <b>Meta</b> account.", "Check the code matches the one shown here and approve it. Nothing to paste back — this page saves the login, runs a test turn and shares it with the VMs."],
+    steps: ["Waiting for the Muse CLI to print the login link…"], paste: "" },
   antigravity: { name: "Antigravity (Google)", steps: ["Open the link below and sign in with Google as <b>you</b>; allow offline access.", "Your browser then fails to load a <code>http://localhost:51121/…</code> page. That is expected: copy that whole address and paste it here."], paste: "paste the http://localhost:51121/oauth-callback?… address" },
 };
 function setFlowCopy(p, st) {

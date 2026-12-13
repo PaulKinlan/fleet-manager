@@ -101,6 +101,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const init = { signal: AbortSignal.timeout(15000), headers };
     if (body) { init.method = "POST"; init.body = JSON.stringify(body); headers["content-type"] = "application/json"; }
     const r = await fetch(hubBase + path, init);
+    if (!r.ok) throw new Error(`hub ${path}: HTTP ${r.status}`);
     return r.json();
   };
 
@@ -109,7 +110,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     try {
       await fetchHub("/api/heartbeat", collectHostTelemetry({ vm: VM }));
       await syncCooldowns({ vm: VM, fetchHub });
-    } catch {}
+    } catch (err) { console.error("heartbeat failed:", err.message); }
   };
   const workTick = async () => {
     if (busyTick) return;
@@ -132,7 +133,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   console.log(`fleet-worker ${VM} started (hub=${HUB})`);
   heartbeat();
-  setInterval(heartbeat, 30e3).unref();
-  setInterval(workTick, 120e3).unref();
-  setInterval(hourlyTick, 3600e3).unref();
+  setInterval(heartbeat, 30e3);
+  // Leave scheduling to systemd unless the operator has retired the legacy timers.
+  if (process.env.FLEET_WORKER_SCHEDULE === "1") {
+    setInterval(workTick, 120e3);
+    setInterval(hourlyTick, 3600e3);
+  }
 }

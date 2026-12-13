@@ -88,6 +88,14 @@ model_cooldown_until() {
   jq -r --arg p "$p" --arg now "$now" 'if (.[$p] // "") > $now then .[$p] else empty end' "$cd" 2>/dev/null
 }
 
+admit_worktree() {
+  [ -d "$1" ] && return 0
+  local used
+  used=$(df -Pk "$HOME" | awk 'NR==2 {sub(/%$/, "", $5); print $5}')
+  [[ $used =~ ^[0-9]+$ ]] && ((used < 85)) && return 0
+  echo "new worktree paused: disk ${used:-unknown}% (limit 85%)" >&2
+  return 1
+}
 default_conf() {
   local lane=$1 dflt; dflt=$(cat "$HOME/.fleet/default-branch" 2>/dev/null || echo main)
   case $lane in
@@ -95,10 +103,12 @@ default_conf() {
            else write_conf coord coord "" "$HOME/$P"; fi ;;
     merger)
       local wt="$HOME/worktrees/$P-merger"; local R; R=$(repo_dir)
+      admit_worktree "$wt" || return 1
       [ -d "$wt" ] || git -C "$R" worktree add -q --detach "$wt" "refs/remotes/origin/$dflt" 2>/dev/null || true
       write_conf merger merger "" "$wt" ;;
     pr-steward|planner|triager|qa|ops|deps|docs)   # GitHub stewardship lanes: own detached worktree (reproductions, PR checkouts)
       local wt="$HOME/worktrees/$P-$lane"; local R; R=$(repo_dir)
+      admit_worktree "$wt" || return 1
       [ -d "$wt" ] || git -C "$R" worktree add -q --detach "$wt" "refs/remotes/origin/$dflt" 2>/dev/null || true
       write_conf "$lane" "$lane" "" "$wt" ;;
   esac
@@ -504,12 +514,13 @@ case $c in
           echo "refusing to spawn reviewer '$name': no rotation model outside the implementer's family (implementer runs '$impl'). Pass an explicit cross-family model (fleet-ccfq)" >&2
           exit 1
         fi
-        model="$probe"
+
       fi
     fi
 
     dflt=$(cat "$HOME/.fleet/default-branch" 2>/dev/null || echo main)
     wt="$HOME/worktrees/$P-$name"
+    admit_worktree "$wt" || exit 1
     git -C "$R" fetch -q origin
     [ -d "$wt" ] || git -C "$R" worktree add -q -b "fleet/$name" "$wt" "refs/remotes/origin/$dflt" 2>/dev/null \
       || git -C "$R" worktree add -q "$wt" "fleet/$name" || { echo "worktree failed" >&2; exit 1; }
