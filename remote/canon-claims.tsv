@@ -1,0 +1,33 @@
+# remote/canon-claims.tsv - one MEASURED claim per row, re-checkable with: bin/fleet-canon-check --table
+# (fleet-5qipu). The format is: bead <TAB> shape <TAB> path <TAB> symbol <TAB> action_when_resolved <TAB> note
+#
+# WHY THIS REGISTER EXISTS AND WHY IT IS NOT A SWEEP LIST: the bead assumed most `review-failed`
+# beads were already resolved on main by a landing on another branch, so a sweep would clear them.
+# The measurement refuted that premise: of the TEN open beads carrying the label FOUR needed a
+# board action - two already resolved on main (fleet-8f9fs, whose defect never landed, and
+# fleet-sdn9, repaired two days before it was filed), one fixed by a DIFFERENT line while other
+# parts of its batch are unlanded (fleet-lk9a), and one whose label named a superseded review
+# ROUND rather than its finding (fleet-rw38: "round superseded, work not finished") - and SIX
+# were correctly labelled with work genuinely outstanding. A sweep built on the assumption would
+# have closed six live items. Each row below is one content
+# question, and verdicts are advisory: the tool never writes, so every closure and relabel decided
+# from it is a human decision recorded on the bead.
+#
+# shape: fix-present   the fix own symbol must exist on origin/main
+#        defect-absent the defect own TEXT must be gone from origin/main (0 occurrences)
+#        path-present  the fix is a whole new file that must exist on origin/main
+# Symbol matching is FIXED-STRING and SYMBOL-BASED, never by line number: a bead quoted line numbers
+# rot (fleet-sdn9 :140/:765 now resolve to :180/:863), so matching numbers manufactures false negatives.
+# Measured against canon 8bbf9bf0 on 2026-10-14. A row that stops reproducing its verdict means main
+# moved, not that the claim was wrong - re-measure before acting on the difference.
+fleet-8f9fs	defect-absent	roles/	tail -F	ALREADY-CLOSED-AS-DUPLICATE	no role file on main instructs lanes to block with tail -F; closed 2026-10-14 as a duplicate of gvovi, whose dep edge carries the decision
+fleet-gvovi	fix-present	roles/	Block on the event and end your turn instead	REMOVE-LABEL	the no-sleep rule under each role heading; the branch is unmerged and its own tip still carries tail -F
+fleet-jnab9	path-present	remote/run-suites.sh	-	REMOVE-LABEL	the parallel suite runner; the fast gate is still the strict serial loop at remote/fast-gate.sh:249
+fleet-k1fu	fix-present	bin/fleet-heavy	get_lock_holder	REMOVE-LABEL	slot-lock holder identity; main still inherits the lock fd across the child it bounds
+fleet-lk9a	defect-absent	bin/fleet-disk-hygiene	archive="$EVIDENCE_DIR/${subject}-${stamp}.tar.gz"	REMOVE-LABEL	the P1 data loss; FIXED ON MAIN BY A DIFFERENT LINE (1a84d96) with per-run timestamps, while three other batch2 parts are unlanded
+fleet-q60k	defect-absent	bin/fleet-check	coverage_verified=($cov[0].indeterminate != true)	REMOVE-LABEL	pre-field records certified COVERAGE VERIFIED; no fail-closed variant exists on main
+fleet-rw38	defect-absent	remote/lanes.sh	UNGUARDED	REMOVE-LABEL	the empty-model spawn does not fall over; its fix tip is unmerged, its base is far behind main, and the second half of the fix is unlanded; label removed as a superseded ROUND and the bead kept OPEN - "round superseded, work not finished"
+fleet-sdn9	fix-present	bin/fleet-check	preempted.$job_pid	ALREADY-CLOSED	preemption marker mismatch; repaired by ef1477f on 2026-10-10, two days BEFORE the bead was filed; label left as coord directed
+fleet-vtvb	defect-absent	bin/fleet-budget	HOME/.fleet/check.conf	REMOVE-LABEL	reads the home config directly, bypassing the precedence chain bin/fleet-check uses
+fleet-xshg	defect-absent	bin/fleet-land-message	cd "$repo" && timeout 60 bd	REMOVE-LABEL	the beads DB is inferred from the cwd and never named; qyab moot closure does not touch this premise
+fleet-76ge	fix-present	bin/fleet-check	cmd_sha	KEEP-OPEN-NOT-A-CANDIDATE	recorded here for contrast: blocked and parked with an ACCURATE label, so it is not free work and not part of this register complaint

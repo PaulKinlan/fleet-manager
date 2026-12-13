@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# fleet-close-landed [--dry-run] [--quiet] [--repo DIR]
+#
+# Close beads that have ALREADY LANDED but were never closed.
+#
+# WHY: the landing flow (roles/merger.md step 4 "Record") labels a bead `merged` and comments
+# `MERGED <sha> - ...`, but nothing closes it. So every landing leaves the bead OPEN forever and the
+# backlog grows even while work lands: on the hub, 467 beads were open on 2026-10-13 with 10 of them
+# provably on main. This sweep is the missing close step, and it is IDEMPOTENT and EVIDENCE-ONLY:
+# a bead is closed only when the merger's own `MERGED <sha>` record names a commit that is an
+# ancestor of the default branch. A `merged` label with no verifiable record is reported, not closed.
+#
+# Safe to run on a timer (hub-tick) or by hand. Epics are never closed (their children may be open).
+set -uo pipefail
+
+dry=0; quiet=0; repo_arg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --quiet)   quiet=1 ;;
+    --repo)    repo_arg="${2:-}"; shift ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) echo "fleet-close-landed: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+FLEET_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+[ -f "$FLEET_DIR/fleet.conf" ] && source "$FLEET_DIR/fleet.conf"
+[ -f "$HOME/.fleet/local.conf" ] && source "$HOME/.fleet/local.conf"
+
+repo="${repo_arg:-${FLEET_REPO_DIR:-$HOME/${FLEET_PROJECT:-fleet}}}"
+default="${FLEET_DEFAULT_BRANCH:-main}"
+say() { [ "$quiet" = 1 ] || echo "fleet-close-landed: $*"; }
+
+[ -d "$repo" ] || { echo "fleet-close-landed: no such repo: $repo" >&2; exit 1; }
+cd "$repo" || exit 1
+
+# Prefer the remote-tracking ref: a stale local default branch would make an unlanded sha look landed.
+ref="origin/$default"
+git rev-parse -q --verify "$ref" >/dev/null 2>&1 || ref="$default"
+if ! git rev-parse -q --verify "$ref" >/dev/null 2>&1; then
+  echo "fleet-close-landed: cannot resolve $ref in $repo" >&2; exit 1
+fi
+
+# Candidates: open beads carrying the merger's `merged` label.
+mapfile -t ids < <(bd list --label merged --json --limit 0 --all 2>/dev/null \
+  | jq -r '.[] | select(.status != "closed" and .status != "done") | .id' 2>/dev/null)
+
+closed=0; skipped=0; norec=0
+for id in "${ids[@]}"; do
+  [ -n "$id" ] || continue
+  show=$(bd show "$id" --json 2>/dev/null | jq -c '.[0] // .' 2>/dev/null)
+  [ -n "$show" ] || { skipped=$((skipped+1)); continue; }
+  type=$(jq -r '.issue_type // ""' <<<"$show")
+  if [ "$type" = "epic" ]; then skipped=$((skipped+1)); continue; fi
+  sha=$(bd comments "$id" 2>/dev/null \
+    | grep -oE 'MERGED [0-9a-f]{7,40}' | head -1 | awk '{print $2}')
+  if [ -z "$sha" ]; then
+    say "SKIP $id: labelled merged but no 'MERGED <sha>' record to verify"
+    norec=$((norec+1)); continue
+  fi
+  if ! git merge-base --is-ancestor "$sha" "$ref" 2>/dev/null; then
+    say "SKIP $id: recorded merge $sha is not an ancestor of $ref"
+    skipped=$((skipped+1)); continue
+  fi
+  short=$(git rev-parse --short "$sha" 2>/dev/null || echo "$sha")
+  if [ "$dry" = 1 ]; then
+    say "WOULD CLOSE $id (landed as $short on $(git rev-parse --abbrev-ref --symbolic-full-name "$ref" 2>/dev/null || echo "$ref"))"
+  else
+    if bd close "$id" --force \
+        --reason "Landed on $default as $short ($sha) - the merger's MERGED record verified against $ref; closed automatically by fleet-close-landed. Reopen if this is wrong." >/dev/null 2>&1; then
+      say "CLOSED $id (landed as $short)"
+    else
+      say "FAILED to close $id"
+      skipped=$((skipped+1)); continue
+    fi
+  fi
+  closed=$((closed+1))
+done
+
+say "done: ${closed} closed, ${skipped} skipped, ${norec} without a verifiable record (repo=$repo ref=$ref)"
+exit 0

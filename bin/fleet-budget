@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# fleet-budget — read-only check of this VM's gate medians against docs/speed.md's budgets.
+#
+#   fleet-budget                 full + fast gate: current command, median/max, verdict, exit 1 if over
+#   fleet-budget --fast          only the fast gate (R2: <=60s and a strict subset of the full gate)
+#   fleet-budget --lanes         full-gate time by lane (R13: only the merger should be spending it)
+#   fleet-budget --tiers         the newest full-gate log: gate steps and node:test tier split
+#   fleet-budget --json          the same numbers as JSON (adds the R13 block below)
+#
+# R13 IS A WEEKLY SHARE, SO IT NEEDS A WINDOW AND A FLEET WIDE VIEW (fleet-1ojy.5). Without either, the
+# answer is a lifetime average of one VM, which cannot fall below its budget however well the rule is
+# obeyed; and `--check` cannot gate a sweep. Hence, on top of the modes above:
+#
+#   --since <n>d|<n>h|<n>m|<ISO>   count only records at/after this time (default: all history)
+#   --fleet                       every fleet VM's records, read from the hub (per-VM share + violators);
+#                                 an unreadable VM is REPORTED, never skipped
+#   --check                       exit non-zero when the non-merger share is over budget, so a weekly
+#                                 sweep and a CI step can act on it instead of a human reading output
+#   --non-merger-max <pct>        the R13 threshold (default 10)
+#
+# The measurement is the CHECKED side of R13 (measured 2026-10-11: 915 of 1781 full-gate runs fleet wide
+# were non-merger, 54.0 h = 51% of all full-gate VM time). `--check` exits 1 when a VM is over the share
+# and 2 when a VM could not be read at all: a green check means every VM was read and none was over.
+#
+# Why: a budget nobody measures is an aspiration. Everything here is read from the SAME cached records
+# fleet-check already writes (~/.fleet/checks/<tree>.json): no gate is run, nothing is written, and the
+# numbers are the ones landing capacity is actually paying. The CURRENT command is the one CONFIGURED in
+# ~/.fleet/check.conf — the same file fleet-check sources and runs. fleet-mace: this tool used to guess
+# "current" from the newest record's own cmd, without ever reading the config, so it certified medians of
+# RETIRED gates as OK (exit 0) when check.conf had moved on, and OK for gates configured nowhere at all.
+# Records whose cmd differs from the configured command are retired generations: counted (obsolete_n),
+# never judged (docs/speed.md R3/R4).
+set -uo pipefail
+C="$HOME/.fleet/checks"
+CONF="$HOME/.fleet/check.conf"
+FULL_BUDGET=${FLEET_FULL_BUDGET:-300}
+FAST_BUDGET=${FLEET_FAST_BUDGET:-60}
+MODE="both"
+SINCE=""; NMMAX=${FLEET_NON_MERGER_MAX:-10}; CHECKIT=0; FLEET=0; JSONOUT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fast) MODE=fast ;;
+    --lanes) MODE=lanes ;;
+    --tiers) MODE=tiers ;;
+    --both) MODE=both ;;
+    --json) JSONOUT=1 ;;
+    --fleet) FLEET=1 ;;
+    --check) CHECKIT=1 ;;
+    --since) SINCE=${2:-}; shift ;;
+    --since=*) SINCE=${1#*=} ;;
+    --non-merger-max) NMMAX=${2:-10}; shift ;;
+    --non-merger-max=*) NMMAX=${1#*=} ;;
+    "") ;;
+    *) sed -n 2,20p "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  esac
+  shift
+done
+[ -d "$C" ] || { echo "fleet-budget: $C does not exist on this VM (no gate has run here)"; exit 2; }
+
+# Read the configured commands from the SAME file fleet-check sources and runs, with the same semantics
+# (plain shell sourcing). Sourced in a subshell so a broken conf cannot derail the report: whatever it
+# still sets is what fleet-check would run, and a conf that dies sets nothing — which becomes the
+# NOT-CONFIGURED state below, not a crash. The conf's stdout is discarded (it must not pollute the
+# capture); its stderr is left visible on purpose, so a broken conf is audible.
+if [ -f "$CONF" ]; then
+  conf_pair=$( exec 3>&1; CHECK_CMD=''; CHECK_FAST_CMD=''; source "$CONF" >/dev/null; printf '%s\036%s' "${CHECK_CMD:-}" "${CHECK_FAST_CMD:-}" 1>&3 )
+  CHECK_CMD=${conf_pair%%$'\036'*}
+  CHECK_FAST_CMD=${conf_pair#*$'\036'}
+else
+  CHECK_CMD=''; CHECK_FAST_CMD=''
+fi
+
+# fleet-1ojy.5 (R13): --fleet is the per-VM view, read from the hub. The remote side is a jq PROJECTION of
+# ~/.fleet/checks/*.json, NOT a call to this tool: a project VM's copy of bin/fleet-budget may be an older
+# generation (tooling drift is routine), and the METRIC has to be computed in exactly one place. Every VM is
+# named in the output: one that could not be read is reported as unreachable rather than skipped, because a
+# sweep that goes green on whichever VMs it managed to reach is the failure this rule exists to prevent.
+FLEET_JSON=""; FLEET_NVM=0; FLEET_UNREACH=0
+if [ "$FLEET" = 1 ]; then
+  FLEET_JSON=$(mktemp -t fleet-budget-fleet.XXXXXX) || exit 2
+  trap 'rm -f "$FLEET_JSON"' EXIT
+  HERE=$(cd "$(dirname "$0")" && pwd)
+  # jq, not this script, on the far side: stable interface, no version skew, read-only.
+  REMOTE_Q=$(cat <<'RQ'
+jq -c '{kind:(.kind//"full"),lane:(.lane//"-"),at:(.at//""),run_s:(.run_s//null),secs:(.secs//null),wait_s:(.wait_s//null),state:(.state//"")}' "$HOME"/.fleet/checks/*.json 2>/dev/null
+RQ
+)
+  vms=${FLEET_BUDGET_VMS:-}
+  if [ -z "$vms" ]; then
+    vms=$(timeout 60 "$HERE/fleet" ls 2>/dev/null | awk 'NR>1 && $1 ~ /^[a-z][a-z0-9-]{1,40}$/ {print $1}')
+  fi
+  [ -n "$vms" ] || { echo "fleet-budget: --fleet could not list any VM (fleet ls failed; set FLEET_BUDGET_VMS=\"vm1 vm2\")" >&2; exit 2; }
+  self=$(hostname 2>/dev/null | cut -d. -f1)
+  for vm in $vms; do
+    FLEET_NVM=$((FLEET_NVM+1))
+    if [ "$vm" = "$self" ] || [ "$vm" = "${FLEET_HUB:-fleet-manager}" ]; then
+      out=$(bash -c "$REMOTE_Q" 2>/dev/null) || out=""
+    elif [ -n "${FLEET_BUDGET_SSH:-}" ]; then
+      out=$(timeout "${FLEET_BUDGET_SSH_TIMEOUT:-25}" $FLEET_BUDGET_SSH "$vm" "$REMOTE_Q" 2>/dev/null) || out=""
+    else
+      out=$(timeout "${FLEET_BUDGET_SSH_TIMEOUT:-25}" "$HERE/fleet" sh "$vm" "$REMOTE_Q" 2>/dev/null) || out=""
+    fi
+    if [ -z "${out//[$' \t\n']/}" ]; then
+      printf '{"vm":"%s","unreachable":true}\n' "$vm" >> "$FLEET_JSON"; FLEET_UNREACH=$((FLEET_UNREACH+1)); continue
+    fi
+    printf '%s\n' "$out" | jq -c --arg vm "$vm" 'select(type == "object") | . + {vm:$vm}' >> "$FLEET_JSON" 2>/dev/null
+  done
+fi
+
+python3 - "$C" "$MODE" "$FULL_BUDGET" "$FAST_BUDGET" "$CHECK_CMD" "$CHECK_FAST_CMD" "$CONF" \
+        "$SINCE" "$NMMAX" "$CHECKIT" "$JSONOUT" "$FLEET_JSON" "$FLEET" <<'PY'
+import json, glob, os, re, sys, statistics, collections, datetime
+C, MODE, FB, FAB = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+FULL_CMD, FAST_CMD, CONF = sys.argv[5], sys.argv[6], sys.argv[7]
+SINCE, NMMAX = sys.argv[8], float(sys.argv[9])
+CHECKIT, JSONOUT = sys.argv[10] == "1", sys.argv[11] == "1"
+FLEET_JSON, FLEET = sys.argv[12], sys.argv[13] == "1"
+
+
+def parse_since(spec):
+    """R13 IS A WEEKLY SHARE, SO IT NEEDS A WINDOW (fleet-1ojy.5).
+
+    Without --since the report below is a lifetime average of one VM: the hub reads 84% merger today, and
+    most of the remaining 16% is runs from before the rule was enforced, so the number cannot fall however
+    well the rule is obeyed. A share that can never move is not a check. Accepts <n>d/<n>h/<n>m or an ISO
+    timestamp; None means all history."""
+    if not spec:
+        return None
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([dhm])\s*", spec)
+    if m:
+        return datetime.datetime.now(datetime.timezone.utc).timestamp() - float(m.group(1)) * {"d": 86400, "h": 3600, "m": 60}[m.group(2)]
+    try:
+        d = datetime.datetime.fromisoformat(spec.strip().replace("Z", "+00:00"))
+    except ValueError:
+        print("fleet-budget: --since %r is not <n>d/<n>h/<n>m or an ISO timestamp" % spec, file=sys.stderr)
+        sys.exit(2)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
+def at_ts(r):
+    s = (r.get("at") or "").strip()
+    if not s:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
+def is_merger(lane):
+    """R13 exempts the lane whose JOB is the union gate: `merger` on the hub, <vm>-merger on a project VM.
+    Every other lane that ran a full gate is named below, coord included - naming it is the point."""
+    return lane == "merger" or lane.endswith("-merger")
+
+
+def lane_stats(records):
+    """Full-gate VM time by lane, as RUN time: a lane that QUEUED was not running (fleet-1ojy.7)."""
+    lanes = collections.defaultdict(lambda: {"n": 0, "d": 0.0, "q": 0.0})
+    wall_only = 0
+    for r in records:
+        if r.get("kind") != "full":
+            continue
+        d, src = duration(r)
+        if d is None:
+            continue
+        e = lanes[r.get("lane") or "-"]
+        e["n"] += 1
+        e["d"] += d
+        if src == "wall":
+            wall_only += 1
+        w = _num(r.get("wait_s"))
+        if w is not None:
+            e["q"] += w
+    return lanes, wall_only
+
+
+def nm_split(lanes):
+    """(total_run_secs, non_merger_run_secs, {lane: entry}) - the R13 share."""
+    tot = sum(e["d"] for e in lanes.values()) or 1.0
+    nm = {a: e for a, e in lanes.items() if not is_merger(a)}
+    return tot, sum(e["d"] for e in nm.values()), nm
+
+
+def pct(n, d):
+    return 100.0 * n / (d or 1.0)
+
+
+def say(*a, **k):
+    """Human report lines go through here, so --json can suppress them WITHOUT skipping the computation.
+
+    fleet-1ojy.5: the R13 numbers below are computed in the same block that prints them, and a machine
+    consumer (a weekly sweep) must get them without a single line of prose in front of the JSON. Errors keep
+    using print(..., file=sys.stderr): --json silences the report, never a failure."""
+    if not JSONOUT:
+        print(*a, **k)
+recs = []
+for p in glob.glob(os.path.join(C, "*.json")):
+    if re.search(r"\.json\.\d+$", p):      # rotated attempts are history, not the current gate
+        continue
+    try:
+        d = json.load(open(p))
+    except Exception:
+        continue
+    if d.get("state") not in ("PASS", "FAIL"):
+        continue
+    recs.append({"kind": "fast" if (d.get("kind") == "fast" or p.endswith(".fast.json")) else "full",
+                 "state": d.get("state"), "secs": d.get("secs"),
+                 "run_s": d.get("run_s"), "wait_s": d.get("wait_s"), "at": d.get("at") or "",
+                 "cmd": d.get("cmd") or "", "lane": d.get("lane") or "-",
+                 "sha": d.get("sha"), "log": d.get("log") or "",
+                 "unmapped": len((d.get("coverage") or {}).get("unmapped") or []) if isinstance(d.get("coverage"), dict) else 0,
+                 "suites": len((d.get("coverage") or {}).get("suites") or []) if isinstance(d.get("coverage"), dict) else 0})
+
+# fleet-1ojy.5: the window. Records that carry no usable `at` cannot be shown to be inside it, so they are
+# dropped and COUNTED, and the count is printed: an exclusion nobody can see is how a share gets invented.
+since_ts = parse_since(SINCE)
+win_lab = ""
+undated_n = 0
+if since_ts is not None:
+    kept = []
+    for r in recs:
+        t = at_ts(r)
+        if t is None:
+            undated_n += 1
+            continue
+        if t >= since_ts:
+            kept.append(r)
+    win_lab = ", since %s" % datetime.datetime.fromtimestamp(since_ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    recs = kept
+
+def median(xs):
+    return statistics.median(xs) if xs else None
+
+def _num(v):
+    return v if isinstance(v, (int, float)) else None
+
+def duration(r):
+    """THE GATE'S DURATION IS THE TIME IT RAN, NOT THE TIME IT SPENT QUEUED (fleet-1ojy.7).
+
+    `secs` is the worker's TOTAL WALL TIME and is stamped before the job contends for the heavy slot, so it
+    includes however long the job waited for its turn. That is not a guess: fleet-cph0 split the two for
+    exactly this reason and the record has carried `run_s` and `wait_s` separately ever since.
+
+    Judging a gate's BUDGET against `secs` charges queue time to the gate, so a fast gate that queued behind
+    a merger's landing is reported as a slow gate. Crediting `secs` to a LANE charges it to a lane that was
+    not running anything. Both are the same error: a number that does not describe its source.
+
+    Measured on the hub (2026-10-13) before this fix: fast-gate PASS records had median secs=64s -> "OVER
+    BUDGET" against the 60s budget while their median run_s was 22s; the largest fast record was secs=2231
+    against run_s=541, and the largest single wait was 2143s. One real record: secs=859, run_s=171,
+    wait_s=687 - 80% of the number the budget was judged on was queue.
+
+    Returns (seconds, source): 'run' (the run time the record states), 'derived' (secs - wait_s, for a record
+    that has the split but no run_s), or 'wall' (secs alone: a record old enough to predate the split, so it
+    is still judged but COUNTED as the weaker witness it is), else (None, None).
+    """
+    run = _num(r.get("run_s"))
+    if run is not None:
+        return run, "run"
+    secs = _num(r.get("secs"))
+    if secs is None:
+        return None, None
+    wait = _num(r.get("wait_s"))
+    if wait is not None:
+        return max(0.0, secs - wait), "derived"
+    return secs, "wall"
+
+def summary(kind, configured):
+    """Judge only the records that belong to the command configured NOW (fleet-mace).
+
+    The old code derived 'current' from the NEWEST record's own cmd, which made cur always non-empty
+    ('obsolete: len(cur) == 0' was unreachable dead code) and let retired generations pass as current.
+    Currency now comes from the config, exactly as fleet-check's own cache-reuse test does (exact cmd
+    equality), so 'obsolete' is reachable and 'not configured' is a state of its own."""
+    rs = [r for r in recs if r["kind"] == kind]
+    budget = FB if kind == "full" else FAB
+    if not configured:
+        # R3: both gates must be configured in check.conf for every repo. With nothing configured, no
+        # record can be shown to be current — refuse to certify instead of judging whatever is on disk.
+        return {"state": "NOT-CONFIGURED", "configured": False, "cmd": "",
+                "n": len(rs), "cur_n": 0, "obsolete_n": len(rs), "obsolete": False, "defined": False,
+                "since": None, "median": None, "max": None, "passes": 0, "fails": 0, "unmapped": 0}
+    cur = [r for r in rs if r["cmd"] == configured]
+    # fleet-1ojy.7: judge the gate on the time it RAN. Queue wait is real but it is not this gate's budget,
+    # and it is reported separately below so the exclusion is visible rather than silent.
+    judged = [(d, src) for d, src in (duration(r) for r in cur if r["state"] == "PASS") if d is not None]
+    pas = [d for d, _ in judged]
+    waits = [w for w in (_num(r.get("wait_s")) for r in cur) if w is not None]
+    s = {"configured": True, "cmd": configured, "n": len(rs), "cur_n": len(cur),
+         "obsolete_n": len(rs) - len(cur),
+         "since": (min(r["at"] for r in cur)[:10] or None) if cur else None,
+         "median": median(pas), "max": max(pas) if pas else None, "passes": len(pas),
+         "fails": sum(1 for r in cur if r["state"] == "FAIL"),
+         "unmapped": max((r["unmapped"] for r in cur), default=0),
+         "judged_on_run": sum(1 for _, src in judged if src == "run"),
+         "judged_on_wall": sum(1 for _, src in judged if src == "wall"),
+         "queue_n": len(waits), "queue_total": round(sum(waits)) if waits else 0,
+         "queue_max": round(max(waits)) if waits else 0}
+    # The explicit state is the point (fleet-mace): "no record for the configured command" and "the
+    # configured gates are fine" are DIFFERENT answers, and neither may hide behind a median computed
+    # from a gate nobody runs.
+    if not rs:                  s.update(state="NO-RECORDS",   obsolete=False, defined=False)
+    elif not cur:               s.update(state="OBSOLETE",     obsolete=True,  defined=False)
+    elif not pas:               s.update(state="NO-PASS",      obsolete=False, defined=True)
+    elif s["median"] <= budget: s.update(state="OK",           obsolete=False, defined=True)
+    else:                       s.update(state="OVER-BUDGET",  obsolete=False, defined=True)
+    return s
+
+full, fast = summary("full", FULL_CMD), summary("fast", FAST_CMD)
+out = {"vm": os.uname().nodename, "checks_dir": C, "check_conf": CONF,
+       "budgets": {"full": FB, "fast": FAB},
+       "full": {k: v for k, v in full.items() if k != "cmd"},
+       "full_cmd": (full.get("cmd") or "")[:160],
+       "fast": {k: v for k, v in fast.items() if k != "cmd"},
+       "fast_cmd": (fast.get("cmd") or "")[:160]}
+
+def short(c):
+    return (c or "").split("\n")[0][:60]
+
+def verdict(s, budget, label):
+    # A CHECKER MUST NOT BE GREEN ABOUT A GATE IT COULD NOT SEE (fleet-mace). Every non-OK state below
+    # is a distinct, named refusal to certify — not a median of whatever happened to be on disk.
+    st = s.get("state")
+    if st == "NOT-CONFIGURED":
+        return ("%s: NOT CONFIGURED - no command for this gate in %s (docs/speed.md R3: both gates exist "
+                "for every repo); nothing on this VM can certify it" % (label, CONF))
+    if st == "NO-RECORDS":
+        return ("%s: NO RECORDS - configured (`%s`) but it has never run on this VM (fleet-check caches to "
+                "%s); a budget nobody measures is an aspiration (R1)" % (label, short(s.get("cmd")), C))
+    if st == "OBSOLETE":
+        return ("%s: OBSOLETE - %d record(s) on this VM, none for the command configured now (`%s`); they "
+                "measured a gate nobody runs any more. Run the current gate before trusting any median (R4)"
+                % (label, s["n"], short(s.get("cmd"))))
+    if st == "NO-PASS":
+        return "%s: %d record(s) for the current command, none PASS - no median to judge" % (label, s["cur_n"])
+    v = "OK" if st == "OK" else "OVER BUDGET by %.0f%%" % (100 * (s["median"] / budget - 1))
+    return "%s: median %.0fs / max %.0fs over %d PASS runs since %s [budget %.0fs] -> %s" % (
+        label, s["median"], s["max"], s["passes"], s["since"], budget, v)
+
+over = False
+# fleet-1ojy.5: R13's state, initialised here because --fast/--tiers never compute it and the exit code
+# below must not depend on which mode ran. `over_nm` is the non-merger share being over budget on this VM;
+# `fleet_over` is the list of VMs over it when --fleet was used.
+over_nm = False
+fleet_over = []
+unreachable = []
+# An over-budget median fails EVERY mode, as before.
+if full.get("median") is not None and full["median"] > FB: over = True
+if fast.get("median") is not None and fast["median"] > FAB: over = True
+# A gate that is not configured, has no records at all, has records only for retired commands, or has no
+# PASS run to take a median from, is a FAILURE OF THE CHECK ITSELF - not a neutral state (fleet-mace).
+# R3 says both gates must exist; a checker that shrugs at a missing gate while printing "OK" for one it
+# can see is how a repo ends up with no fast tier and a green report. Obligatory only for the gate(s) the
+# mode actually inspects.
+def _bad(s):
+    return s.get("state") != "OK"
+if MODE in ("both", "json"):
+    if _bad(full) or _bad(fast): over = True
+elif MODE == "fast":
+    if _bad(fast): over = True
+if full.get("median") and fast.get("median"):
+    out["fast_ratio"] = round(fast["median"] / full["median"], 2)
+    if fast["median"] >= full["median"]:
+        out["fast_note"] = "the fast gate is not a subset of the full gate (R2): it costs %.0f%% of it" % (100 * fast["median"] / full["median"])
+
+if MODE in ("both", "fast"):
+    say(verdict(full, FB, "full gate"))
+    say(verdict(fast, FAB, "fast gate  "))
+    if out.get("fast_note"):
+        say("  ! " + out["fast_note"])
+    for s, lab in ((full, "full"), (fast, "fast")):
+        if s.get("cur_n") and s.get("obsolete_n"):
+            say("  ! %s gate: %d record(s) from retired gate commands are excluded from the median above" % (lab, s["obsolete_n"]))
+    if full.get("defined") and full.get("unmapped"):
+        say("  ! fast-gate coverage: up to %d changed file(s) with no mapped suite (R5)" % full["unmapped"])
+    # fleet-1ojy.7: the median above is RUN time, so say what was left out rather than letting a reader
+    # assume the gates never queue, and flag any record old enough to predate the split.
+    for _s, _lab in ((full, "full"), (fast, "fast")):
+        if _s.get("queue_total"):
+            say("  ! %s gate: judged on RUN time; %d record(s) queued for %ds in total (max %ds) - that waiting "
+                  "is NOT gate time and is not counted above (fleet-1ojy.7)" % (
+                      _lab, _s["queue_n"], _s["queue_total"], _s["queue_max"]))
+        if _s.get("judged_on_wall"):
+            say("  ! %s gate: %d judged record(s) predate the run/wait split, so their wall time MAY include queue time" % (
+                _lab, _s["judged_on_wall"]))
+    say("  full gate command: %s" % ((out["full_cmd"] or "(not configured)").split("\n")[0]))
+    say("  fast gate command: %s" % ((out["fast_cmd"] or "(not configured)").split("\n")[0]))
+
+if MODE in ("both", "lanes"):
+    # fleet-1ojy.7: RUN time, so a lane that QUEUED is not credited with VM work it never did. The queue
+    # wait is reported separately: it is a real cost, but it is the fleet's, not the lane's.
+    lanes, wall_only = lane_stats(recs)
+    tot = sum(e["d"] for e in lanes.values()) or 1
+    say("\nfull-gate VM time by lane (R13: only the merger should be here; RUN time, so queue waits are excluded):")
+    for a, e in sorted(lanes.items(), key=lambda kv: -kv[1]["d"])[:8]:
+        say("  %-28s %6.1f h over %4d runs  %4.1f%%" % (a, e["d"] / 3600, e["n"], 100 * e["d"] / tot))
+    qtot = sum(e["q"] for e in lanes.values())
+    if qtot:
+        say("  ! %ds of heavy-slot queue wait is NOT in the table above - a lane waiting is not a lane running" % round(qtot))
+    if wall_only:
+        say("  ! %d full-gate run(s) carry no run/wait split; their wall time may include queue time" % wall_only)
+    if undated_n:
+        say("  ! %d record(s) carry no usable `at` timestamp and are excluded from the window" % undated_n)
+
+    # fleet-1ojy.5: R13 as a CHECK rather than a remark. The share is stated against the budget, each
+    # non-merger lane that spent full-gate time is NAMED (the bead asks for exactly that: any lane with a
+    # full-gate run and no merger role is a violation to name in the sweep), and --check turns it into an
+    # exit code so a weekly sweep does not depend on a human reading the table.
+    tot_s, nm_s, nm = nm_split(lanes)
+    nm_share = pct(nm_s, tot_s)
+    over_nm = nm_share > NMMAX
+    if over and not CHECKIT:
+        say("  ! the gate median budgets are ALSO over on this VM - that verdict is `fleet-budget`'s, not this")
+        say("    report's, and in --lanes mode it is not the exit code (fleet-1ojy.5); run without --lanes to see it")
+    say("  R13: non-merger share of full-gate VM time on this VM%s: %.1f%% (budget %.0f%%)%s" % (
+        win_lab, nm_share, NMMAX, "  -> OVER" if over_nm else ""))
+    for a, e in sorted(nm.items(), key=lambda kv: -kv[1]["d"])[:5]:
+        say("  ! full-gate time spent by a non-merger lane: %-22s %5.1f h over %3d run(s)  %4.1f%% of this VM" % (
+            a, e["d"] / 3600, e["n"], pct(e["d"], tot_s)))
+    out["r13"] = {"vm": "(this VM)", "window": SINCE or "all", "budget_pct": NMMAX,
+                  "non_merger_pct": round(nm_share, 2), "over_budget": over_nm,
+                  "total_h": round(tot_s / 3600, 2), "non_merger_h": round(nm_s / 3600, 2),
+                  "non_merger_lanes": [{"lane": a, "runs": e["n"], "hours": round(e["d"] / 3600, 2),
+                                        "pct_of_vm": round(pct(e["d"], tot_s), 2)}
+                                       for a, e in sorted(nm.items(), key=lambda kv: -kv[1]["d"])],
+                  "runs_without_split": wall_only, "records_excluded_undated": undated_n}
+
+if FLEET:
+    # fleet-1ojy.5: the per-VM view from the hub - "bin/fleet-budget --lanes per VM, weekly" as one command.
+    # Read from the jq projection of every VM's own records, so the metric is computed once, here, whatever
+    # generation of this tool a project VM happens to carry.
+    by_vm = collections.defaultdict(list)
+    unreachable = []
+    win_excluded = 0
+    try:
+        with open(FLEET_JSON) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                vm = d.get("vm") or "?"
+                if d.get("unreachable"):
+                    unreachable.append(vm)
+                    continue
+                # THE WINDOW APPLIES TO EVERY VM, INCLUDING THE REMOTE ONES (caught by the stub test: the
+                # first version filtered only this VM's records, so one old out-of-window record on another
+                # VM silently decided its share).
+                if since_ts is not None:
+                    t = at_ts(d)
+                    if t is None or t < since_ts:
+                        win_excluded += 1
+                        continue
+                by_vm[vm].append(d)
+    except Exception as e:
+        print("fleet-budget: --fleet: could not read the collected records (%s)" % e, file=sys.stderr)
+        sys.exit(2)
+    all_rows = [r for rows in by_vm.values() for r in rows]
+    t_all, nm_all, nm_all_l = nm_split(lane_stats(all_rows)[0])
+    top_all = sorted(nm_all_l.items(), key=lambda kv: -kv[1]["d"])[:1]
+    top_all_s = ("%s %d run(s) / %.1f h" % (top_all[0][0], top_all[0][1]["n"], top_all[0][1]["d"] / 3600)) if top_all else "-"
+    # Per-VM numbers are computed once, whatever the mode: --check must not depend on which report was
+    # asked for, and the JSON block below has to agree with the table line above it.
+    vm_rows = []
+    wall_all = 0
+    for vm, rows in sorted(by_vm.items()):
+        l_v, wall_v = lane_stats(rows)
+        wall_all += wall_v
+        t_v, nm_v, nm_l = nm_split(l_v)
+        n_v = sum(e["n"] for e in l_v.values())   # full-gate runs that contributed, not records read
+        vm_rows.append((vm, n_v, t_v, nm_v, nm_l, pct(nm_v, t_v)))
+    fleet_over = [(vm, s) for vm, _n, _t, _nm, _l, s in vm_rows if s > NMMAX]
+    runs_all = sum(n for _vm, n, _t, _nm, _l, _s in vm_rows)
+    if MODE in ("both", "lanes"):
+        say("\nper-VM non-merger share of full-gate VM time (R13 budget %.0f%%%s):" % (NMMAX, win_lab))
+        say("  %-22s %8s %9s %6s  %s" % ("VM", "merger%", "non-mgr%", "runs", "top non-merger lane"))
+        for vm, n_v, t_v, nm_v, nm_l, share_v in vm_rows:
+            top = sorted(nm_l.items(), key=lambda kv: -kv[1]["d"])[:1]
+            top_s = ("%s %d run(s) / %.1f h" % (top[0][0], top[0][1]["n"], top[0][1]["d"] / 3600)) if top else "-"
+            say("  %-22s %7.1f%% %8.1f%% %6d  %s" % (vm, pct(t_v - nm_v, t_v), share_v, n_v, top_s))
+        say("  %-22s %7.1f%% %8.1f%% %6d  %s" % ("FLEET TOTAL", pct(t_all - nm_all, t_all), pct(nm_all, t_all),
+                                                    runs_all, top_all_s))
+        if win_excluded:
+            say("  ! %d record(s) outside the window were excluded on the VMs that were read" % win_excluded)
+        if wall_all:
+            say("  ! %d full-gate run(s) fleet wide carry no run/wait split, so their wall time (which may"
+                " include queue wait) is what was credited: read those VMs' shares as approximate" % wall_all)
+        if fleet_over:
+            say("  ! %d VM(s) OVER the %.0f%% non-merger budget: %s" % (
+                len(fleet_over), NMMAX, ", ".join("%s %.1f%%" % (v, s) for v, s in sorted(fleet_over, key=lambda x: -x[1]))))
+        else:
+            say("  no VM is over the %.0f%% non-merger budget" % NMMAX)
+        if unreachable:
+            say("  ! no gate records read from %d VM(s) - this is NOT a pass for them: %s" % (len(unreachable), ", ".join(sorted(unreachable))))
+    out["r13_by_vm"] = {vm: {"window": SINCE or "all", "budget_pct": NMMAX,
+                             "non_merger_pct": round(s, 2), "over_budget": s > NMMAX,
+                             "total_h": round(t_v / 3600, 2), "runs": n_v,
+                             "non_merger_lanes": [{"lane": a, "runs": e["n"], "hours": round(e["d"] / 3600, 2)}
+                                                  for a, e in sorted(nm_l.items(), key=lambda kv: -kv[1]["d"])]}
+                         for vm, n_v, t_v, _nm, nm_l, s in vm_rows}
+    out["r13_by_vm_unreachable"] = sorted(unreachable)
+    out["r13_fleet"] = {"window": SINCE or "all", "budget_pct": NMMAX,
+                        "non_merger_pct": round(pct(nm_all, t_all), 2) if all_rows else None,
+                        "vms_over": [v for v, _ in fleet_over], "vms_unreachable": sorted(unreachable)}
+
+# fleet-1ojy.5: THE EXIT CODE IS THE CHECK, and the JSON surface is complete here - tiers is the only
+# block after this point and it is human-readable log text.
+#   0 = fine   1 = a gate budget is over, or (with --check) an R13 share is over   2 = --check could not
+#   read a VM it was asked about (a green check must mean every VM was actually read)
+# AND A VERDICT THE REPORT DOES NOT SHOW MUST NOT DECIDE THE EXIT CODE: --lanes prints the lane table and
+# the R13 share and never prints the gate medians, so in that mode the R13 check is the exit code -
+# otherwise a hub whose full-gate median is over its budget would fail the R13 sweep for a reason the sweep
+# cannot see. `over` (the median budgets) is noted in the report instead.
+rc = 1 if over else 0
+if CHECKIT and (over_nm or fleet_over):
+    rc = 1
+if CHECKIT and FLEET and unreachable:
+    rc = 2
+if MODE == "lanes":
+    rc = 1 if (CHECKIT and (over_nm or fleet_over)) else 0
+    if CHECKIT and FLEET and unreachable:
+        rc = 2
+if JSONOUT:
+    out["r13_checked"] = bool(CHECKIT)
+    out["exit_code"] = rc
+    print(json.dumps(out, indent=1, sort_keys=True)); sys.exit(rc)
+
+if MODE in ("both", "tiers"):
+    logs = [r for r in recs if r["kind"] == "full" and r["log"] and os.path.exists(r["log"])]
+    if not logs:
+        print("\nno readable full-gate log to tier-split")
+        sys.exit(rc)
+    logs.sort(key=lambda r: r["at"]); L = logs[-1]["log"]
+    _nd, _nsrc = duration(logs[-1])
+    print("\nnewest full-gate log %s (%s, %ss run%s):" % (
+        L.split("/")[-1], logs[-1]["at"][:16],
+        ("%.0f" % _nd) if _nd is not None else "?",
+        "" if _nsrc in (None, "run") else " [wall time: may include queue]"))
+    step = None; cur = {}; marks = collections.Counter(); prev = None; cnt = 0
+    for line in open(L, errors="ignore"):
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip("\n")
+        m = re.match(r"^== (\S+)", line)
+        if m:
+            if prev: marks[prev] += cnt
+            prev, cnt = m.group(1), 0; continue
+        if prev: cnt += 1
+        m = re.match(r"^\[gate\] pre-push: ([a-z-]+) — running (.+?) \(max (\d+)s\)", line)
+        if m:
+            print("  step %-14s max %-5ss %s" % (m.group(1), m.group(3), m.group(2)[:60])); continue
+        m = re.match(r"^ℹ (tests|pass|fail|duration_ms) (\S+)", line)
+        if m:
+            cur[m.group(1)] = m.group(2)
+            if m.group(1) == "duration_ms":
+                print("  node:test invocation: %s tests, pass %s, fail %s, %.1fs" % (
+                    cur.get("tests", "?"), cur.get("pass", "?"), cur.get("fail", "?"),
+                    float(cur["duration_ms"]) / 1000.0)); cur = {}
+            continue
+        m = re.match(r"^(PASS|FAIL) (test-[A-Za-z0-9_.-]+) \(([0-9.]+)(ms|s)\)", line)
+        if m:
+            s_ = float(m.group(3)) / (1000.0 if m.group(4) == "ms" else 1.0)
+            if s_ >= 2: print("  suite %8.1fs %s" % (s_, m.group(2)))
+    if prev: marks[prev] += cnt
+    if marks:
+        print("  bash suite sections (log lines, not seconds - no per-suite timing exists):")
+        for a, n in marks.most_common(6):
+            print("    %-46s %5d lines" % (a, n))
+
+# (--json exited above; rc was decided there, before this human-only block)
+sys.exit(rc)
+PY

@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# fleet-disk-hygiene - recurring, BOUNDED housekeeping for the things that grow per operation and that nothing
+# used to release.
+#
+# WHY THIS EXISTS (fleet-9jq2, from Paul 2026-10-11: "should we make this a standard function of the fleet
+# management that it should do this quite regularly as well as other cleanup"): one project VM reached a 90%
+# FULL DISK and the cause was not the work - it was 48,013 loose git objects (5.84 GiB) against a 268 MiB
+# pack, plus 441 orphaned gate locks and 122 day-old gate logs. `git gc` could not even run, because stale
+# locks from an interrupted worker blocked it, and NOTHING scheduled it. So the growth was invisible until the
+# disk alert fired, and the alert named only the symptom.
+#
+# THIS IS A SIBLING OF bin/fleet-tmp-clean, deliberately: same shape (rules, a never-touch list, a reclaimed
+# report, a bounded log), same 6-hourly cadence, installed the same way. The split is by SUBJECT - tmp-clean
+# owns /tmp and language caches; this owns GIT OBJECTS, the fleet's own check/log store, and evidence
+# directories. Both are safe to run while lanes work.
+#
+# RULES
+# 1. GIT OBJECT HYGIENE: for the canonical checkout and its worktrees, if loose objects exceed a threshold,
+#    clear only FREE stale locks and run `git gc`. Skipped entirely while any git process is running in that
+#    repo, so it can never collide with a lane's rebase/commit/merge.
+# 2. GATE STORE: prune check logs older than FLEET_CHECK_LOG_KEEP_DAYS. The `.json` RECORDS are kept: a gate
+#    verdict is cached per tree and re-running a gate is the expensive thing this store exists to avoid.
+# 3. ORPHANED LOCKS: remove ~/.fleet/checks/*.lock older than an hour that no process holds. fleet-check
+#    writes one per gated tree and never removes it (measured: 441 on one VM), which is litter and also makes
+#    the directory unreadable.
+# 4. EVIDENCE RETENTION: ARCHIVE what is older than FLEET_EVIDENCE_KEEP_DAYS, do not delete it (Paul,
+#    2026-10-11: "we could always compress it and archive it"). Evidence is a record of what a lane found and
+#    how it proved it, which is exactly the kind of thing a later review wants to read - deleting it at 7 days
+#    was the cheap version of retention. It is also almost all text, so it compresses hard: one tar.gz per
+#    subject per month, in ~/.fleet/evidence-archive, keeps the trail at a fraction of the bytes. Only the
+#    ARCHIVES are ever pruned, and on a much longer bound, so the policy is still bounded but is now
+#    "keep it, smaller" rather than "lose it".
+# 5. NEVER TOUCHES: beads/Dolt data, the journal, a repo with git running, uncommitted work, live lane state,
+#    or a check record. Same never-touch discipline as fleet-tmp-clean, and the reason this is safe on a timer.
+# 6. REPORTS what it reclaimed (before/after per subject) and logs to ~/.fleet/disk-hygiene.log, bounded.
+#
+# Usage: fleet-disk-hygiene [--dry-run] [--quiet] [--report]
+set -uo pipefail
+
+DRY_RUN=0; QUIET=0; REPORT=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run|-n) DRY_RUN=1 ;;
+    --quiet|-q)   QUIET=1 ;;
+    --report)     REPORT=1 ;;
+    --help|-h)    echo "Usage: fleet-disk-hygiene [--dry-run] [--quiet] [--report]"; exit 0 ;;
+    *) echo "fleet-disk-hygiene: unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# System services do not reliably inherit HOME, even with User= set. Resolve
+# the invoking uid through NSS before the first HOME expansion; never infer a
+# cleanup target from cwd or an empty string when the identity is unavailable.
+if [ -z "${HOME:-}" ]; then
+  HOME=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR==1 {print $6}')
+  case "$HOME" in
+    /*) [ -d "$HOME" ] || HOME="" ;;
+    *) HOME="" ;;
+  esac
+  [ -n "$HOME" ] || { echo 'fleet-disk-hygiene: cannot resolve HOME for invoking uid; refusing cleanup' >&2; exit 2; }
+  export HOME
+fi
+
+LOG="$HOME/.fleet/disk-hygiene.log"
+mkdir -p "$HOME/.fleet"
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$LOG"; }
+# Test fixtures and relocated installations may have no ~/fleet checkout.
+PATH_IDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fleet-path-idle.py"
+idle() { python3 "$PATH_IDLE" "$1"; }
+# Log the liveness check *before* a destructive operation, so even an interrupted run is auditable.
+safe_remove() { # <file or tree>
+  local target=$1
+  if idle "$target"; then
+    log "idle=yes action=remove path=$target"
+    rm -rf -- "$target"
+  else
+    log "idle=no action=skip path=$target"
+    say "    busy or uninspectable: preserved $target"
+    return 1
+  fi
+}
+
+# Thresholds. Loose-object counts are the leading indicator: a healthy repo sits in the hundreds (measured
+# 283 on mwg-train, 0 on web-uplift) and a repo with an interrupted worker reached 48,013.
+LOOSE_MIN="${FLEET_HYGIENE_LOOSE_MIN:-5000}"
+LOOSE_MAX_KB="${FLEET_HYGIENE_LOOSE_MAX_KB:-102400}" # 100 MiB: trigger gc if loose objects take substantial disk even if count is below threshold
+LOG_KEEP_DAYS="${FLEET_CHECK_LOG_KEEP_DAYS:-7}"
+EVIDENCE_KEEP_DAYS="${FLEET_EVIDENCE_KEEP_DAYS:-7}"          # compress evidence older than this
+EVIDENCE_ARCHIVE_KEEP_DAYS="${FLEET_EVIDENCE_ARCHIVE_KEEP_DAYS:-180}"   # then keep the ARCHIVES this long
+EVIDENCE_DIR="${FLEET_EVIDENCE_ARCHIVE:-$HOME/.fleet/evidence-archive}"
+LOCK_MIN_AGE_MIN="${FLEET_CHECK_LOCK_MIN:-60}"
+
+df_free() { df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}'; }
+df_pct()  { df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $5}'; }
+human()   { awk -v k="${1:-0}" 'BEGIN{ if (k>=1048576) printf "%.1fG", k/1048576; else if (k>=1024) printf "%.0fM", k/1024; else printf "%dK", k }'; }
+
+FREE_BEFORE=$(df_free)
+# Dynamic retention floor: under disk pressure (<2.0 GiB free), accelerate evidence archiving to 2d (or 1d under <1.0 GiB)
+if [ -z "${FLEET_EVIDENCE_KEEP_DAYS:-}" ]; then
+  if [ "${FREE_BEFORE:-0}" -lt 1048576 ]; then
+    EVIDENCE_KEEP_DAYS=1
+  elif [ "${FREE_BEFORE:-0}" -lt 2097152 ]; then
+    EVIDENCE_KEEP_DAYS=2
+  fi
+fi
+say "fleet-disk-hygiene: $HOME at $(df_pct) used, $(human "$FREE_BEFORE") free$([ "$DRY_RUN" = 1 ] && echo '  (DRY RUN)')"
+# Map both potential pressure sources before reclaiming; quiet timer runs still leave this in its log.
+log 'whole-tree map before reclaim (KiB, top 25):'
+# awk prints the first 25 but keeps reading: head closes early, leaving sort
+# writing into a broken pipe and polluting the systemd journal under pipefail.
+(timeout 90 du -xk --max-depth=1 "$HOME" "${FLEET_TMP_DIR:-/tmp}" 2>/dev/null | sort -nr | awk 'NR <= 25' || true) | while IFS= read -r line; do log "map $line"; done
+
+# ---------------------------------------------------------------- 1. git object hygiene
+# A repo is only eligible when no git process is running anywhere in it, checked immediately before acting:
+# `git gc` prunes unreachable objects, and a lane mid-rebase holds exactly those.
+git_in_use() { # <dir>
+  local d=$1
+  pgrep -f "git .*-C?[ =]?$d" >/dev/null 2>&1 && return 0
+  # any git process whose cwd is inside the repo
+  local p cwd
+  for p in $(pgrep -x git 2>/dev/null); do
+    cwd=$(readlink "/proc/$p/cwd" 2>/dev/null || true)
+    case "$cwd" in "$d"*) return 0 ;; esac
+  done
+  return 1
+}
+# A lock is stale only if NOTHING holds it. `flock -n` is the test: it succeeds exactly when the lock is free,
+# which is a fact about the file rather than a guess from its age.
+lock_is_free() { flock -n "$1" -c true 2>/dev/null; }
+clear_stale_git_locks() { # <repo> -> number cleared
+  local r=$1 n=0 f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -n "$(find "$f" -mmin +"$LOCK_MIN_AGE_MIN" 2>/dev/null)" ] || continue
+    lock_is_free "$f" || continue
+    if [ "$DRY_RUN" = 1 ]; then say "    would clear stale lock $(basename "$f")"; else safe_remove "$f" || continue; fi
+    n=$((n+1))
+  done < <(find "$r/.git" -name '*.lock' -o -name 'tmp_obj_*' -o -name 'tmp_pack_*' 2>/dev/null)
+  printf '%s' "$n"
+}
+
+hygiene_repo() { # <repo dir>
+  local r=$1 name; name=$(basename "$r")
+  [ -d "$r/.git" ] || return 0
+  local cnt size size_kb
+  cnt=$(git -C "$r" count-objects -v 2>/dev/null | awk -F': ' '/^count:/{print $2}')
+  size_kb=$(git -C "$r" count-objects -v 2>/dev/null | awk -F': ' '/^size:/{print $2}')
+  size=$(git -C "$r" count-objects -vH 2>/dev/null | awk -F': ' '/^size:/{print $2}')
+  [ -n "$cnt" ] || return 0
+  if [ "$cnt" -lt "$LOOSE_MIN" ] && [ "${size_kb:-0}" -lt "$LOOSE_MAX_KB" ]; then
+    return 0
+  fi
+  if git_in_use "$r" || ! idle "$r/.git/objects"; then
+    say "  $name: $cnt loose objects ($size) but git/objects is in use or uninspectable - skipped this pass"
+    log "idle=no action=skip_gc repo=$r"
+    return 0
+  fi
+  say "  $name: $cnt loose objects ($size) - collecting"
+  log "idle=yes action=gc repo=$r loose=$cnt"
+  [ "$REPORT" = 1 ] && log "loose=$cnt size=$size repo=$name"
+  local cleared; cleared=$(clear_stale_git_locks "$r")
+  [ "$cleared" != 0 ] && say "    cleared $cleared stale lock/temp file(s) that would have blocked gc"
+  if [ "$DRY_RUN" = 1 ]; then say "    would run: git gc"; return 0; fi
+  # Plain `gc`, not `--prune=now`: gc packs the loose objects (which is where the space is) and only prunes
+  # unreachable objects older than 2 weeks, so it cannot destroy work a lane might still want. This script does
+  # not use `--prune=now` anywhere, deliberately: that flag destroys unreachable objects immediately, which is
+  # for a human chasing a specific incident, NOT for a timer that runs unattended every six hours.
+  # The reflog is bounded to 30 days for the same reason: reflog entries keep commits reachable, so an
+  # unbounded one is what makes "unreachable" meaningless, but expiring it entirely would remove the safety net
+  # that lets a lane recover a mistaken reset.
+  git -C "$r" reflog expire --expire=30.days --all >/dev/null 2>&1 || true
+  if git -C "$r" gc --quiet >/dev/null 2>&1; then
+    local after; after=$(git -C "$r" count-objects -v 2>/dev/null | awk -F': ' '/^count:/{print $2}')
+    say "    collected: loose objects $cnt -> $after"
+    log "collected repo=$name loose_before=$cnt loose_after=$after"
+  else
+    say "    gc FAILED (a lock is still held?) - leaving it; next pass will retry"
+    log "gc_failed repo=$name loose=$cnt"
+  fi
+
+  # Prune oversized or stale rerere resolutions (rr-cache). Large generated files
+  # (like .beads/issues.jsonl or dist bundles) accumulate gigabytes of conflict dumps.
+  if [ -d "$r/.git/rr-cache" ]; then
+    local rr_sz_before rr_sz_after
+    rr_sz_before=$(du -sk "$r/.git/rr-cache" 2>/dev/null | awk '{print $1}')
+    if [ "${rr_sz_before:-0}" -gt 10240 ]; then # >10MiB
+      if [ "$DRY_RUN" = 1 ]; then
+        say "    would prune oversized/stale rr-cache ($(human "$rr_sz_before"))"
+      else
+        # Delete entries with files >1MiB (generated files/bundles) or older than 3 days (1 day if <3GiB free)
+        local rr_days=3
+        [ "${FREE_BEFORE:-999999999}" -lt 3145728 ] && rr_days=1
+        find "$r/.git/rr-cache" -type f \( -size +1M -o -mtime +"$rr_days" \) -delete 2>/dev/null || true
+        find "$r/.git/rr-cache" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+        rr_sz_after=$(du -sk "$r/.git/rr-cache" 2>/dev/null | awk '{print $1}')
+        say "    rr-cache pruned: $(human "$rr_sz_before") -> $(human "${rr_sz_after:-0}")"
+        log "rr_cache_pruned repo=$name before_kb=$rr_sz_before after_kb=${rr_sz_after:-0}"
+      fi
+    fi
+  fi
+}
+
+say ""
+say "1. git object hygiene (loose-object litter; skipped whenever git is running there)"
+REPOS="$HOME/$(cat "$HOME/.fleet/repo" 2>/dev/null | xargs basename 2>/dev/null || echo '')"
+for r in "$REPOS" "$HOME"/*/; do
+  r="${r%/}"
+  [ -n "$r" ] || continue
+  [ -d "$r/.git" ] || continue
+  case "$(basename "$r")" in
+    journal)
+      # NEVER touch the journal: it is SHARED with Paul and outside actors (AGENTS.md, coexistence), it is his data,
+      # and loose objects there are a few hundred megabytes against a race with another writer's push - a bad
+      # trade. Every other repo here is the fleet's own working tree.
+      say "  journal: skipped (shared with Paul - never collected by a timer)"
+      continue ;;
+  esac
+  hygiene_repo "$r"
+done
+for r in "$HOME"/worktrees/*/; do
+  r="${r%/}"; [ -d "$r/.git" ] && hygiene_repo "$r"
+done
+
+# ---------------------------------------------------------------- 2/3. the fleet check store
+CHECKS="$HOME/.fleet/checks"
+if [ -d "$CHECKS" ]; then
+  say ""
+  _cksz=$(du -sk "$CHECKS" 2>/dev/null | cut -f1); _cksz=${_cksz:-0}
+  say "2. check store ($(human "$_cksz"))"
+  n=$(find "$CHECKS" -name '*.log' -mtime +"$LOG_KEEP_DAYS" 2>/dev/null | wc -l)
+  if [ "$n" -gt 0 ]; then
+    before=$(du -sk "$CHECKS" 2>/dev/null | cut -f1)
+    if [ "$DRY_RUN" = 1 ]; then say "    would prune $n log(s) older than ${LOG_KEEP_DAYS}d (records kept)"
+    else
+      mapfile -d '' -t old_logs < <(find "$CHECKS" -name '*.log' -mtime +"$LOG_KEEP_DAYS" -print0 2>/dev/null)
+      for f in "${old_logs[@]}"; do safe_remove "$f" || true; done
+    fi
+    say "    pruned $n old log(s); the .json verdict records are kept (a re-run gate is the expensive thing)"
+    [ "$DRY_RUN" = 1 ] || log "check_logs_pruned=$n reclaimed_k=$((${before:-0} - $(du -sk "$CHECKS" 2>/dev/null | cut -f1)))"
+  else
+    say "    no logs older than ${LOG_KEEP_DAYS}d"
+  fi
+  say "3. orphaned gate locks"
+  l=0
+  for f in "$CHECKS"/*.lock; do
+    [ -f "$f" ] || continue
+    [ -n "$(find "$f" -mmin +"$LOCK_MIN_AGE_MIN" 2>/dev/null)" ] || continue
+    lock_is_free "$f" || continue
+    if [ "$DRY_RUN" = 1 ]; then l=$((l+1)); else safe_remove "$f" && l=$((l+1)); fi
+  done
+  say "    ${l} stale lock(s)$([ "$DRY_RUN" = 1 ] && echo ' would be removed' || echo ' removed') (fleet-check writes one per tree and never deletes it)"
+  [ "$l" -gt 0 ] && [ "$DRY_RUN" = 0 ] && log "orphaned_locks_removed=$l"
+fi
+
+# ---------------------------------------------------------------- 4. orphaned heavy preemption markers
+# Fleet-gate/check normally consume their own marker. Only reap abandoned markers after a day,
+# once the named process group is gone and no process holds the marker open. Never touch slot*.who.
+HEAVY_DIR=${FLEET_HEAVY_DIR:-/tmp/fleet-heavy}
+if [ -d "$HEAVY_DIR" ]; then
+  say "4. stale heavy preemption markers"
+  for f in "$HEAVY_DIR"/preempted.*; do
+    [ -f "$f" ] || continue
+    pg=${f##*.}; case "$pg" in ''|*[!0-9]*) continue;; esac
+    [ -n "$(find "$f" -mmin +1440 2>/dev/null)" ] || continue
+    kill -0 -"$pg" 2>/dev/null && continue
+    if [ "$DRY_RUN" = 1 ]; then say "    would prune $f (pgid $pg dead)"
+    else safe_remove "$f" && say "    pruned $f (pgid $pg dead)"; fi
+  done
+fi
+
+# ---------------------------------------------------------------- 4b. stale static build output in worktrees
+# Hugo/Jekyll/Vite write build output INSIDE the worktree (`public/`, `dist/`, `_site/`), which is
+# gitignored and regenerated by the next build. On the Hugo sites each worktree carries ~600 MB of it,
+# so a handful of idle worktrees is 2-3 GB of pure duplicate and is what repeatedly pushed
+# paul-kinlan-me to 95% (2026-11-14). Only reaped when the tree has been untouched for 2 h, so a build
+# in flight is never had from under itself.
+say ""
+buildout=0
+for r in "$HOME"/worktrees/*/; do
+  r=${r%/}; [ -d "$r" ] || continue
+  for od in public dist _site; do
+    d="$r/$od"
+    [ -d "$d" ] || continue
+    [ -n "$(find "$r" -maxdepth 1 -mmin -120 -not -name "$od" -print -quit 2>/dev/null)" ] && continue
+    k=$(du -sk "$d" 2>/dev/null | cut -f1); k=${k:-0}
+    [ "$k" -ge 51200 ] || continue
+    if [ "$DRY_RUN" = 1 ]; then say "    would reclaim $od in $(basename "$r") ($(human "$k"))"
+    else rm -rf "$d" 2>/dev/null && buildout=$((buildout + k)); fi
+  done
+done
+[ "$buildout" -gt 0 ] && say "4b. stale build output in worktrees: reclaimed $(human "$buildout")"
+
+# ---------------------------------------------------------------- 5. evidence: compress and archive
+say ""
+say "4. evidence (compress + archive older than ${EVIDENCE_KEEP_DAYS}d, keep archives ${EVIDENCE_ARCHIVE_KEEP_DAYS}d)"
+mkdir -p "$EVIDENCE_DIR"
+arch_total=0
+for d in "$HOME"/*evidence "$HOME"/*-evidence; do
+  [ -d "$d" ] || continue
+  n=$(find "$d" -maxdepth 1 -mindepth 1 -mtime +"$EVIDENCE_KEEP_DAYS" 2>/dev/null | wc -l)
+  [ "$n" -gt 0 ] || continue
+  subject=$(basename "$d")
+  stamp=$(date -u +%Y-%m)
+  # Each run gets its own archive: replacing a previous monthly archive would lose earlier evidence.
+  archive="$EVIDENCE_DIR/${subject}-${stamp}-$(date -u +%Y%m%dT%H%M%S)-$$.tar.gz"
+  before=$(du -sk "$d" 2>/dev/null | cut -f1); before=${before:-0}
+  if [ "$DRY_RUN" = 1 ]; then
+    say "    $subject: would archive $n entr(y|ies) -> $(basename "$archive")"
+    continue
+  fi
+  # tar the old entries out, and only REMOVE THEM IF THE ARCHIVE SUCCEEDS. An archive step that deletes its
+  # input on failure is a deletion step, which is the thing this replaced.
+  # Snapshot only idle entries. Never re-run find after archiving: new/changed entries were not archived.
+  list=$(mktemp) || continue
+  mapfile -d '' -t old_evidence < <(find "$d" -maxdepth 1 -mindepth 1 -mtime +"$EVIDENCE_KEEP_DAYS" -print0 2>/dev/null)
+  for entry in "${old_evidence[@]}"; do
+    if idle "$entry"; then
+      printf './%s\0' "${entry#"$d"/}" >> "$list"
+      log "idle=yes action=archive path=$entry"
+    else
+      log "idle=no action=skip path=$entry"
+    fi
+  done
+  if [ ! -s "$list" ]; then rm -f "$list"; continue; fi
+  if tar czf "${archive}.tmp" -C "$d" --null -T "$list" 2>/dev/null; then
+    mv "${archive}.tmp" "$archive"
+    while IFS= read -r -d '' entry; do
+      # Recheck just before removal; another process may have opened it during compression.
+      safe_remove "$d/$entry" || true
+    done < "$list"
+    rm -f "$list"
+    after=$(du -sk "$d" 2>/dev/null | cut -f1); after=${after:-0}
+    asz=$(du -sk "$archive" 2>/dev/null | cut -f1); asz=${asz:-0}
+    arch_total=$((arch_total + before - after))
+    say "    $subject: archived $n entr(y|ies) -> $(basename "$archive") ($(human "$asz")); reclaimed $(human $(( before - after )))"
+    log "evidence_archived subject=$subject entries=$n archive=$(basename "$archive") archive_k=$asz reclaimed_k=$(( before - after ))"
+  else
+    rm -f "${archive}.tmp" "$list"
+    say "    $subject: ARCHIVE FAILED - leaving the evidence in place rather than deleting it"
+    log "evidence_archive_failed subject=$subject"
+  fi
+done
+# prune only the ARCHIVES, and on a much longer bound
+if [ -d "$EVIDENCE_DIR" ]; then
+  old=$(find "$EVIDENCE_DIR" -name '*.tar.gz' -mtime +"$EVIDENCE_ARCHIVE_KEEP_DAYS" 2>/dev/null | wc -l)
+  if [ "$old" -gt 0 ]; then
+    if [ "$DRY_RUN" = 1 ]; then say "    would prune $old archive(s) older than ${EVIDENCE_ARCHIVE_KEEP_DAYS}d"
+    else
+      mapfile -d '' -t old_archives < <(find "$EVIDENCE_DIR" -name '*.tar.gz' -mtime +"$EVIDENCE_ARCHIVE_KEEP_DAYS" -print0 2>/dev/null)
+      for f in "${old_archives[@]}"; do safe_remove "$f" || true; done
+      say "    checked $old archive(s) older than ${EVIDENCE_ARCHIVE_KEEP_DAYS}d"
+    fi
+  fi
+  atot=$(du -sk "$EVIDENCE_DIR" 2>/dev/null | cut -f1); atot=${atot:-0}
+  say "    archive store: $(basename "$EVIDENCE_DIR") ($(human "$atot"))"
+fi
+[ "$arch_total" -gt 0 ] && log "evidence_reclaimed_k=$arch_total"
+
+# ---------------------------------------------------------------- 5. report
+FREE_AFTER=$(df_free)
+say ""
+say "done: disk $(df_pct) used, $(human "$FREE_AFTER") free (was $(human "$FREE_BEFORE"))"
+RECLAIMED=$(( FREE_AFTER - FREE_BEFORE ))
+[ "$RECLAIMED" -gt 0 ] && say "     reclaimed $(human "$RECLAIMED")"
+[ "$DRY_RUN" = 0 ] && log "disk_free_k_before=$FREE_BEFORE disk_free_k_after=$FREE_AFTER reclaimed_k=$RECLAIMED pct=$(df_pct)"
+
+# bounded log, same discipline as fleet-tmp-clean
+if [ -f "$LOG" ]; then
+  tail -n 500 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+fi
+exit 0

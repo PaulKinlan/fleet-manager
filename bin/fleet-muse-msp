@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# fleet-muse-msp — the fleet's Muse (MSP) client. The client itself is JavaScript: remote/muse-msp.mjs.
+#
+# WHY A WRAPPER AND NOT THE NODE SCRIPT HERE (fleet-4t9c, measured on this branch 2026-10-12). The hub's gate
+# syntax-sweeps `bin/*` with `bash -n` for every file that carries a shebang, WITHOUT looking at the interpreter:
+#
+#   for f in bin/* remote/*.sh; do ... head -c 2 "$f" | grep -q #! ...; bash -n "$f" ...; done
+#
+# so a `#!/usr/bin/env node` file in bin/ is parsed as shell and the FULL GATE fails on its first `//` comment
+# — which is exactly what happened to the merged tree 008068cb: 66/67 syntax-clean, one failure, everything else
+# green, and the whole landing blocked. The sweep's file selection is the bug and it is filed separately
+# (fleet-4t9c, plus fleet-lf82/fleet-k6dc/fleet-egi2 on the same `grep -q #!` line); a fix there is hub tooling
+# and not this change's job. What this change owns is not being the first file to walk into it: bin/ holds a
+# POSIX shell entry point, and the JavaScript lives in remote/ next to the other .mjs tools, where the gate
+# checks it with `node --check` (its .mjs loop covers remote/*.mjs).
+#
+# The entry point's NAME and behaviour are unchanged on purpose: every caller — remote/muse.sh's --probe, the
+# tests, docs/muse.md, an operator typing it — keeps working, and the wrapper adds no behaviour of its own.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+JS="$HERE/remote/muse-msp.mjs"
+if [ ! -f "$JS" ]; then
+  printf 'fleet-muse-msp: %s is missing (partial bundle? re-run: fleet sync <vm>)\n' "$JS" >&2
+  exit 3
+fi
+# node resolution: the fleet's lanes and services have no nvm on PATH (see remote/provision.sh's toolchain
+# guard), so try the usual places before giving up, and NAME the failure rather than letting exec report
+# "node: command not found" against this file's name.
+NODE_BIN=$(builtin type -P node 2>/dev/null || true)
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  for c in "$HOME/.nvm/versions/node"/*/bin/node /usr/bin/node /usr/local/bin/node; do
+    [ -x "$c" ] && NODE_BIN="$c" && break
+  done
+fi
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  printf 'fleet-muse-msp: node not found (the MSP client is JavaScript). Install the toolchain: fleet sync <vm>\n' >&2
+  exit 3
+fi
+exec "$NODE_BIN" "$JS" "$@"

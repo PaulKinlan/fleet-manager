@@ -1,0 +1,73 @@
+# tools/suite-map.tsv — which suites cover which changed path. The ONLY place affected-only selection is
+# decided (docs/speed.md R5: "selection is affected-only, driven by a changed-path -> suite map, and the
+# map fails loudly on an unmapped file").
+#
+# FORMAT
+#   <glob><TAB><suite> [<suite> ...]     a changed path matching <glob> runs those suites
+#   !<glob>                              EXEMPT: no suite can cover this path (docs, config, CI)
+#
+# RULES
+#   * Globs are bash patterns and are tested with `[[ $path == $glob ]]`, so `*` also crosses `/`.
+#   * A changed file under tests/ that is itself a suite maps to ITSELF, before this file is consulted.
+#     That is not a nicety: docs/speed.md R14 names "changed test files that do not map to themselves" as a
+#     defect it measured on chrome-agent-platform.
+#   * A row beats an exemption (the map is consulted first). Use `!` only for a path that genuinely has no
+#     suite, and say why in the comment on that line.
+#   * A source file with several covering suites must list ALL of them. The map is a claim, and listing the
+#     suites that ran proves nothing about the ones that did not: agents-q0mt mapped one module to seven
+#     suites and omitted the eighth, and seven green suites produced no signal at all about the missing one
+#     (fleet-1n0z, roles/lessons.md). That failure mode is not detectable from this file — the full gate on
+#     the merged union is the independent oracle, and that is what it is for.
+#   * A file you cannot map is a DESIGN finding, not a reason to add an exemption: say so on the bead
+#     (docs/speed.md R6 — one owner per file, small surfaces, a suite per module).
+
+# --- source -> every suite that covers it -------------------------------------------------------------
+# ONE MODULE PER ROW, deliberately. A directory-wide row (`src/*.ts`) would silently claim that suites
+# written before a module existed cover that module too - so a brand-new `src/thing.ts` would run green
+# against suites that never saw it. That is fleet-1n0z failure mode (b), and the map cannot detect it for
+# itself. With one row per module, a new module is UNMAPPED and the fast gate exits non-zero until its
+# author names the suites that cover it. That is the whole point of this file.
+src/greet.ts	tests/unit/greet.test.ts tests/integration/greet.integration.test.ts
+
+# --- the observability overlay (src/obs/**) ------------------------------------------------------------
+# ONE MODULE PER ROW, for the reason spelled out at the top of this file: a directory-wide `src/obs/*` row
+# would claim that every suite covers every module, so a brand-new module would run green against suites that
+# never saw it (fleet-1n0z failure mode (b)).
+#
+# `src/obs/service.ts` deliberately does NOT name the browser suite: the browser tier needs a browser and the
+# permission flags that only tools/browser-gate.sh passes, so routing it into the fast gate would make the
+# fast gate fail for a reason outside the diff (docs/speed.md §3). It runs once per landing, from the FULL
+# gate, over the whole tier - see the `!tests/browser/**` exemption below and `docs/observability.md`.
+src/obs/config.ts	tests/unit/obs-config.test.ts
+src/obs/ids.ts	tests/unit/obs-ids.test.ts
+src/obs/redact.ts	tests/unit/obs-redact.test.ts
+src/obs/store.ts	tests/unit/obs-store.test.ts
+src/obs/trace.ts	tests/unit/obs-trace.test.ts
+src/obs/reports.ts	tests/unit/obs-reports.test.ts
+src/obs/health.ts	tests/unit/obs-runtime.test.ts tests/unit/obs-version.test.ts
+src/obs/runtime.ts	tests/unit/obs-runtime.test.ts
+# The version/health-vocabulary suite covers BOTH modules it asserts on, so a change to either runs it.
+src/obs/version.ts	tests/unit/obs-version.test.ts
+src/obs/headers.ts	tests/unit/obs-headers.test.ts
+src/obs/admin.ts	tests/unit/obs-admin.test.ts
+src/obs/service.ts	tests/integration/obs-service.integration.test.ts
+
+# --- the gate itself is code, and it has its own suite -------------------------------------------------
+tools/verify-kinds.sh	tools/verify-kinds.test.sh
+tools/fast-gate.sh	tools/fast-gate.test.sh
+tools/browser-gate.sh	tools/browser-gate.test.sh
+tools/suite-map.tsv	tools/fast-gate.test.sh
+tools/gate.conf	tools/fast-gate.test.sh
+tools/check.conf	tools/fast-gate.test.sh
+
+# --- exemptions: no suite can cover these --------------------------------------------------------------
+!tests/browser/**	# the BROWSER tier is the FULL gate's (tools/browser-gate.sh), never the fast one: it needs a
+# browser and the permission flags only that script passes, so no fast-gate suite can cover it. The map
+# exemption is documentation - tools/fast-gate.sh also refuses to select it syntactically.
+!docs/**	# prose; a wrong doc is a docs-drift finding (the nightly factory line files it), not a test
+!**/*.md	# nested prose: same reason
+!*.md		# top-level prose (README, AGENTS, THREAT_MODEL): same reason
+!.github/**	# CI config: it is exercised by running it, on the platform's own runner
+!LICENSE
+!THREAT_MODEL.md
+tools/probe.sh	tools/probe.test.sh

@@ -1,0 +1,15 @@
+[Unit]
+Description=Fast-forward the read-only journal clone
+
+[Service]
+Type=oneshot
+User=@USER@
+# autostash: local dirt (bd stat caches, a stray lockfile edit) used to fail this rc=128, silently (fleet-2uf)
+# The clone must be ON the canonical branch before pulling. Without this, "git pull" follows the UPSTREAM OF WHATEVER HEAD IS: on a side branch it rebases
+# THAT branch and main never advances, with no warning (agents-factory measured a clone
+# 691 commits / three days stale on fleet/modern-web-canonical-v2 while git status was clean,
+# so every lane on that VM read three-day-old coordination instructions - fleet-tc6u).
+# checkout fails loudly if the worktree is dirty rather than discarding anything, which is
+# correct: on the hub the journal is writable and a silent reset would lose the coordinator's work.
+ExecStart=/usr/bin/git -C @HOME@/journal checkout -q main
+ExecStart=/usr/bin/git -C @HOME@/journal -c rebase.autoStash=true -c pull.rebase=true pull -q

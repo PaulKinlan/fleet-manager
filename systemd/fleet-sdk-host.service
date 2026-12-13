@@ -1,0 +1,29 @@
+[Unit]
+Description=fleet SDK lane host: every pi lane of this VM in one process (sdk-host/host.mjs)
+After=network-online.target fleet-inbox.service
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+# Lanes run gates, tests and browsers in this cgroup. Leave headroom for the inbox,
+# dashboard and sshd so a runaway job is OOM-killed here, not a VM-wide livelock.
+MemoryHigh=70%
+MemoryMax=80%
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=@HOME@/fleet/sdk-host
+ExecStart=@NODEDIR@/node @HOME@/fleet/sdk-host/host.mjs
+Restart=always
+RestartSec=5
+# only the host is signalled; it disposes its sessions. Detached fleet-gate/fleet-check jobs survive.
+KillMode=process
+TimeoutStopSec=40
+# Delegate cgroup controllers so lane processes can create per-browser containment cgroups (fleet-mj1s)
+Delegate=cpu memory pids
+# Move host process into supervisor sub-cgroup so the unit root cgroup can enable subtree controllers
+DelegateSubgroup=supervisor
+
+[Install]
+WantedBy=multi-user.target

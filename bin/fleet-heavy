@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# fleet-heavy <command...> — run a CPU/RAM-heavy command (full test suite, build, npm ci, browser
+# gate) through a per-VM queue so several lanes can work in parallel without thrashing a 2-CPU VM.
+# Lanes keep editing, reading and reviewing concurrently; only the heavy gates take turns.
+#   FLEET_HEAVY_SLOTS (default 1) = how many heavy jobs may run at once on this VM.
+# Exit code is the command's. Prints queue position while waiting.
+# `fleet-heavy --status` prints each slot as 'slot<i> free' or 'slot<i> held:<label>'.
+# Waiting is FIFO by arrival ticket: a later short job cannot overtake an earlier one.
+# --status reads FLEET_HEAVY_SLOTS from YOUR environment; a lane with a different value sees
+# a different slot count than the jobs currently running use.
+set -uo pipefail
+# fleet-53g8n: the ONE place that turns a pgid read out of a file into a signal. Sourced, not copied: the gate
+# suite and bin/fleet-check --stop use the same helper, so 'never signal a pgid out of a file' has one
+# implementation instead of three that can drift.
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/kill-targets.sh"
+[ $# -gt 0 ] || { sed -n 2,10p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+pool=""
+if [ "${1:-}" = "--pool" ]; then
+  shift
+  pool="${1:-}"
+  shift || true
+fi
+slots=${FLEET_HEAVY_SLOTS:-1}
+# auto = one slot per FLEET_HEAVY_CPUS_PER_SLOT (default 3) online cores, at least 1. nproc follows a live
+# `resize --cpu`, so when the pool scaler grows a VM, queued gates start in parallel without a restart.
+if [ "$slots" = auto ]; then slots=$(( $(nproc) / ${FLEET_HEAVY_CPUS_PER_SLOT:-3} )); [ "$slots" -ge 1 ] || slots=1; fi
+dir=${FLEET_HEAVY_DIR:-/tmp/fleet-heavy}
+if [ "$pool" = "fast" ] && [ -n "${FLEET_FAST_SLOTS:-}" ] && [ -z "${FLEET_HEAVY_DIR:-}" ]; then
+  dir="/tmp/fleet-heavy-fast"
+  slots="${FLEET_FAST_SLOTS:-2}"
+elif [ -n "$pool" ] && [ -z "${FLEET_HEAVY_DIR:-}" ]; then
+  dir="/tmp/fleet-heavy-$pool"
+fi
+mkdir -p "$dir"
+# get_lock_holder <file> — queries /proc/locks for the pid holding an exclusive FLOCK on <file>
+get_lock_holder() {
+  local target_file=$1
+  [ -f "$target_file" ] || return 0
+  [ -r /proc/locks ] || return 0
+  local i_ino i_dev i_maj i_min target
+  i_ino=$(stat -c '%i' "$target_file" 2>/dev/null || true)
+  i_dev=$(stat -c '%d' "$target_file" 2>/dev/null || true)
+  [ -n "$i_ino" ] && [ -n "$i_dev" ] || return 0
+  i_maj=$(( (i_dev >> 8) & 0xfff | (i_dev >> 32) & ~0xfff ))
+  i_min=$(( (i_dev & 0xff) | (i_dev >> 12) & ~0xff ))
+  target=$(printf '%02x:%02x:%s' "$i_maj" "$i_min" "$i_ino")
+  awk -v t="$target" -v ino="$i_ino" '$2 == "FLOCK" && ($0 ~ t || $6 ~ (":" ino "$")) { print $5; exit }' /proc/locks 2>/dev/null || true
+}
+
+# flock is the AUTHORITY on whether a slot is held; slot<i>.who is only a human-readable label.
+# A killed job may leave the label behind, and a surviving descendant can hold the inherited fd
+# after its wrapper dies, so neither PID liveness nor the label decides anything:
+#   free  iff a non-blocking flock on the slot succeeds;
+#   prune a stale label iff (and only iff) that flock succeeds.
+# fleet-8gimv, fleet-rh2ry: slot_state validates .who against /proc/locks when available.
+slot_state() {  # prints "free" or "held:<label>"
+  local i=$1 fd
+  exec {fd}>"$dir/slot$i" 2>/dev/null || { echo "held:unknown (cannot open slot file)"; return; }
+  if flock -n "$fd"; then
+    exec {fd}>&-; echo free
+  else
+    exec {fd}>&-
+    local l; l=$(cat "$dir/slot$i.who" 2>/dev/null || true)
+    echo "held:${l:-unknown}"
+  fi
+}
+prune_stale_labels() {
+  local i f xfd
+  for i in $(seq 1 "$slots"); do
+    [ -e "$dir/slot$i.who" ] || continue
+    [ "$(slot_state "$i")" = free ] && rm -f "$dir/slot$i.who"
+  done
+  # A waiter killed between creating its temp ticket and renaming it leaves litter that nothing
+  # else cleans; the lock being free is proof its owner is gone.
+  # fleet-cj9so: guard against unbound xfd under set -u and non-regular files
+  for f in "$dir"/.ticket.tmp.*; do
+    [ -f "$f" ] || { rm -rf "$f" 2>/dev/null || true; continue; }
+    xfd=""
+    if ( exec 3<>"$f" ) 2>/dev/null; then
+      exec {xfd}<>"$f"
+      if flock -n "$xfd"; then rm -f "$f"; fi
+      exec {xfd}>&-
+    else
+      rm -f "$f" 2>/dev/null || true
+    fi
+  done
+}
+waiting_count() {
+  local f n c=0
+  for f in "$dir"/tickets/*; do
+    [ -e "$f" ] || continue
+    n=${f##*/}; case "$n" in ''|*[!0-9]*) continue;; esac; c=$((c+1))
+  done
+  echo "$c"
+}
+# FIFO waiting. A plain flock poll loop is unfair: every waiter re-polls every 5s and whoever's
+# poll lands first wins, so a later short job can overtake an earlier P0 setup (measured on
+# chrome-agent-platform: a 23:12 job took the slot while a 23:03 job was still waiting).
+# Each waiter takes an arrival ticket and may only take the slot while it holds the lowest live
+# ticket. A ticket is a file whose owner holds a flock on it for as long as it waits, so a waiter
+# that dies is detected by "this ticket's lock is free" and pruned — no PID bookkeeping.
+myticket=0
+ticket_take() {
+  local cfd n
+  # Allocate the number under a lock so two waiters cannot take the same one, then make the
+  # ticket VISIBLE ONLY ONCE ITS LOCK IS HELD: create and flock a temp file and rename it into
+  # place (rename carries the flock with the inode). Otherwise a waiter could observe a
+  # just-created, not-yet-locked ticket and prune a live waiter as dead.
+  exec {cfd}>"$dir/.ticket.lock"; flock "$cfd"
+  n=$(cat "$dir/.ticket.next" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$dir/.ticket.next"
+  # Landing first (2026-10-08): the merger's gate is the one that moves work to main, so its tickets sort
+  # ahead of every implementer's (implementer tickets are offset by 1e9). FIFO within each class.
+  case "${FLEET_HEAVY_PRIORITY:-}${FLEET_LANE:-}" in 1*|merger) ;; *) n=$((n + 1000000000));; esac
+  mkdir -p "$dir/tickets"
+  exec {tfd}>"$dir/.ticket.tmp.$$"; flock -n "$tfd"
+  mv -f "$dir/.ticket.tmp.$$" "$dir/tickets/$n"
+  myticket=$n
+  exec {cfd}>&-
+}
+ticket_is_lowest() {
+  # Numeric comparison, not glob order: '10' sorts before '9' as a string.
+  # fleet-cj9so: guard against unbound xfd under set -u and non-regular files
+  local f n xfd min=""
+  for f in "$dir"/tickets/*; do
+    [ -f "$f" ] || { rm -rf "$f" 2>/dev/null || true; continue; }
+    n=${f##*/}
+    case "$n" in ''|*[!0-9]*) continue;; esac
+    if [ "$n" != "$myticket" ]; then
+      xfd=""
+      if ( exec 3<>"$f" ) 2>/dev/null; then
+        exec {xfd}<>"$f"
+        if flock -n "$xfd"; then rm -f "$f"; exec {xfd}>&-; continue; fi   # owner gone: prune
+        exec {xfd}>&-
+      else
+        rm -f "$f" 2>/dev/null || true
+        continue
+      fi
+    fi
+    if [ -z "$min" ] || [ "$n" -lt "$min" ]; then min=$n; fi
+  done
+  [ -z "$min" ] || [ "$min" = "$myticket" ]
+}
+ticket_drop() { [ "$myticket" -gt 0 ] && rm -f "$dir/tickets/$myticket"; }
+
+prune_stale_labels
+case "${1:-}" in
+  --status)
+    for i in $(seq 1 "$slots"); do
+      st=$(slot_state "$i")
+      case "$st" in free) echo "slot$i free";; *) echo "slot$i $st";; esac
+    done
+    echo "waiting: $(waiting_count)"
+    exit 0;;
+esac
+# Re-entrant: a command already running inside a slot (fleet-gate -> a script that itself calls
+# fleet-heavy) runs directly instead of waiting for the slot its own parent holds (fleet-p4i deadlock).
+[ -n "${FLEET_HEAVY_HELD:-}" ] && exec "$@"
+ticket_take
+[ "$myticket" -gt 0 ] || { echo "fleet-heavy: could not take a ticket (is $dir writable?)" >&2; exit 1; }
+waited=0
+while :; do
+  for i in $(seq 1 "$slots"); do
+    exec {fd}>"$dir/slot$i"
+    if flock -n "$fd"; then
+      if [ ! -e "$dir/tickets/$myticket" ]; then ticket_take; fi   # /tmp cleaner ate our ticket
+      if ticket_is_lowest; then
+        [ $waited -gt 0 ] && echo "fleet-heavy: got slot $i after ${waited}s" >&2
+        echo "$$ ${FLEET_VM:-?}-${FLEET_LANE:-?} $(date -u +%T) $*" > "$dir/slot$i.who"
+        ticket_drop
+        # fleet-doog: THE JOB MUST NOT INHERIT THE SLOT DESCRIPTOR. flock locks belong to the open file
+        # DESCRIPTION, not to the process, so a descendant that inherits this fd keeps the slot held after this
+        # wrapper dies. Measured 2026-10-11: two processes WAITING for the slot were themselves holding it, the
+        # merger's gate sat 30 minutes behind a dead owner, and nothing reported it - a wedged fleet looked like
+        # an idle lane. The wrapper keeps its own copy, so the lock is still held for as long as the job runs,
+        # which is the point; the subshell closes its copy before exec'ing the job, so the job and everything it
+        # spawns start without it. Closing a FIXED fd is not sufficient: this fd number is allocated by bash
+        # ({fd}) and was 10 in the incident, which is why the 'exec 9>&-' elsewhere never covered it.
+        ( eval "exec ${fd}>&-"; FLEET_HEAVY_HELD=1 nice -n 10 "$@" )
+        rc=$?
+        rm -f "$dir/slot$i.who"; exit $rc
+      fi
+      exec {fd}>&-   # an older-ticket waiter is ahead of us: give the slot back
+    else
+      exec {fd}>&-
+    fi
+  done
+  prune_stale_labels
+  # PREEMPTION (2026-10-08, Paul: "why is there any wait time?"): a priority (merger) ticket never waits for an
+  # implementer's job. It stops the implementer job's process tree; that job's fleet-check sees the preempted
+  # marker and re-queues itself automatically (an interrupted check is not a verdict).
+  if [ "$myticket" -lt 1000000000 ]; then
+    for w in "$dir"/slot*.who; do
+      [ -f "$w" ] || continue; read -r hp hl _ < "$w"
+      case "$hl" in *-merger) continue;; esac
+      [ -n "$hp" ] && kill -0 "$hp" 2>/dev/null || continue
+      # fleet-rh2ry, fleet-8gimv: verify the slot is actually locked and hp is the true holder
+      slot_file="${w%.who}"
+      [ -f "$slot_file" ] || continue
+      sfd=""
+      if ( exec 3<"$slot_file" ) 2>/dev/null; then
+        exec {sfd}<"$slot_file"
+        if flock -n "$sfd"; then
+          exec {sfd}>&-
+          rm -f "$w" 2>/dev/null || true
+          continue
+        fi
+        exec {sfd}>&-
+      fi
+      # Stop the whole PROCESS GROUP, not the descendants (fleet-uhxq). The marker below is already named
+      # for the pgid, but the kill walked the parent chain instead - so a child that reparented, or one
+      # spawned between the walk and the kill, survived and went on burning CPU. That is the orphan
+      # chrome-agent-platform caught: an esbuild builder still running while the merger's own gate ran,
+      # because preemption killed the job WRAPPER and left its process group alive. A negative pid signals
+      # the group, which is the thing that actually has to stop.
+      # fleet-53g8n: THIS PGID CAME OUT OF A /tmp .who FILE, WHICH IS DATA WE DID NOT WRITE, SO READING IT IS
+      # NOT AUTHORISING IT. The old line was 'pg=$(ps -o pgid= -p "$hp" | tr -d ' ')' followed by
+      # 'kill -TERM -"$pg"'. A file whose first field is 1 gives hp=1, which PASSES the liveness check above
+      # (init is always alive), ps returns pgid 1, and 'kill -TERM -1' is POSIX for every process this user may
+      # signal - then 'kill -KILL -1'. pgid_of refuses non-numbers, and kill_group_safe refuses 0, 1, and OUR
+      # OWN process group, so a sentinel in a file can no longer become a whole-user kill.
+      pg=$(pgid_of "$hp") || { echo "fleet-heavy: REFUSING to preempt $hl - slot file names pid '$hp', which yields no usable pgid" >&2; continue; }
+      # The refusal is checked BEFORE the preempted marker: a marker for a kill that never happened would make
+      # the job re-queue itself for a preemption it did not suffer, which is a new bug in place of the old one.
+      # The validation is therefore a separate, signal-free step (kill_group_targetable is kill_group_safe's own
+      # refusal rule, used here so the notice below cannot outlive a refused kill).
+      kill_group_targetable "$pg" || { echo "fleet-heavy: REFUSING to signal pgid $pg for $hl (sentinel, non-numeric, or our own group)" >&2; continue; }
+      # THE NOTICE IS PUBLISHED BEFORE THE SIGNAL (fleet-7x57j). It used to be written AFTER the kill, and the
+      # consumer wakes up in between: fleet-gate and fleet-check `wait` on this job, so the wrapper returns the
+      # instant the signal kills it and immediately looks for preempted.$pg to decide whether to re-queue.
+      # Measured on a loaded box: signal at .514748, consumer's wait-return at .519812, the notice written at
+      # .524104 - and the only thing that saved the re-queue was the consumer's incidental 0.1s poll loop in
+      # sweep_group. When that poll returned first (a gate is by definition a loaded box, so it did), the
+      # wrapper concluded "not preempted", exited as a plain failure, and the gate became a non-verdict:
+      # intermittently 5a-5d red, and test 2 red with it. Publishing first closes the window by construction -
+      # the job cannot die before the signal, and the signal cannot precede the notice.
+      # fleet-7hbf6 (review P2 on fleet-7x57j): A NOTICE WHOSE WRITE FAILED IS NOT A NOTICE. `touch`'s exit
+      # status was ignored here (this script runs `set -uo pipefail`, NOT -e), so a full disk, an unwritable or
+      # read-only queue directory, or a path that is a directory left the kill going ahead with nothing for the
+      # consumer to see - the SAME "wake with no notice" window, reached by a different route. Reproduced by a
+      # stub touch that fails only for */preempted.*: MARKER_WRITE_FAILED, then 'preempting ...', NO notice file,
+      # holder dead.
+      # THE CONDITION IS THE THING THE CONSUMER WILL LOOK FOR, NOT THE COMMAND'S EXIT STATUS: a success status is
+      # a claim about touch, not about what a reader can see. The consumers read this path as a REGULAR FILE
+      # (bin/fleet-check:785 uses -f, bin/fleet-gate:73 uses -e), so -f is asserted between the write and the
+      # signal. On failure the kill is REFUSED - the same rule the validation above follows, that a notice and
+      # the signal it describes must not come apart: no notice, no signal. The priority job then waits for the
+      # slot instead of taking it. That is the honest outcome: a queue directory that cannot hold a notice cannot
+      # record that a gate was displaced, and silently killing one turns its gate into a non-verdict that some
+      # lane re-runs - the failure this ordering exists to remove. NOTE it is deliberately NOT "signal by any
+      # other means": there is no other channel, the consumer decides by looking at this file after `wait`
+      # returns. NOTE also that an EXISTING notice is accepted even if touch failed: what matters is that the
+      # consumer will find it, which is why the assertion is about the file rather than the command.
+      trc=0
+      touch "$dir/preempted.$pg" 2>/dev/null || trc=$?
+      if [ ! -f "$dir/preempted.$pg" ]; then
+        echo "fleet-heavy: REFUSING to signal pgid $pg for $hl - the preemption notice $dir/preempted.$pg could not be published (touch exited $trc): a gate killed with no notice wakes as an ordinary failure and is never re-queued, so the kill is refused until the notice can be written" >&2
+        rm -f "$dir/preempted.$pg" 2>/dev/null || true
+        continue
+      fi
+      kill_group_safe "$pg" TERM || { rm -f "$dir/preempted.$pg"; echo "fleet-heavy: REFUSING to signal pgid $pg for $hl (sentinel, non-numeric, or our own group)" >&2; continue; }
+      echo "fleet-heavy: preempting $hl (pid $hp, pgid $pg) for the merger" >&2
+      sleep 3
+      # Escalate only if the group is still alive: -0 tests for existence without signalling anything.
+      if kill -0 -"$pg" 2>/dev/null; then
+        echo "fleet-heavy: $hl (pgid $pg) ignored SIGTERM; sending SIGKILL" >&2
+        kill_group_safe "$pg" KILL || true
+        sleep 1
+        kill -0 -"$pg" 2>/dev/null && echo "fleet-heavy: WARNING pgid $pg survived SIGKILL - a stray remains" >&2
+      fi
+    done
+  fi
+  if [ $((waited % 60)) -eq 0 ]; then
+    busy=""
+    for i in $(seq 1 "$slots"); do
+      st=$(slot_state "$i")
+      [ "$st" != free ] && busy="${busy:+$busy; }slot$i ${st#held:}"
+    done
+    [ -n "$busy" ] || busy="none"
+    echo "fleet-heavy: waiting for a heavy slot (busy: $busy)" >&2
+  fi
+  sleep 5; waited=$((waited+5))
+done

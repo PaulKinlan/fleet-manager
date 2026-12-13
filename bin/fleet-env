@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# fleet-env — the hub's shared environment variables and CLI tokens, replicated to every fleet VM.
+#
+#   fleet env                       list what is recorded, with scope and where it is set
+#   fleet env set NAME=value [...]  add or change (hub record + push to the scoped VMs now)
+#       --desc "what it is for"     shown in the dashboard and in `fleet env`
+#       --scope all|<vm,vm>         which VMs get it (default all)
+#   fleet env unset NAME [...]      remove (hub record + push everywhere so it is deleted on VMs)
+#   fleet env push [vm ...]         re-push what is recorded (no args: every VM)
+#
+# Values live in ~/.fleet/env-vars.json on the hub (0600) and metadata in ~/.fleet/env-meta.json.
+# Each VM's remote/push-env.sh writes them into ~/.fleet/env inside a marked block, which every lane,
+# watchdog, check and hook sources - EXCEPT credential-looking names, which go to ~/.fleet/secrets.env
+# (not sourced; read with bin/fleet-secret) so they are not inherited by every process (fleet-eyb3). Secrets are never printed back, only their names and scope.
+set -uo pipefail
+FLEET_DIR="${FLEET_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+FLEET_BIN="${FLEET_BIN:-}"
+[ -n "$FLEET_BIN" ] || FLEET_BIN=$(command -v fleet 2>/dev/null || echo "$FLEET_DIR/bin/fleet")
+source "$HOME/.fleet/env" 2>/dev/null || true
+source "$FLEET_DIR/fleet.conf" 2>/dev/null || true
+[ -f "$HOME/.fleet/local.conf" ] && source "$HOME/.fleet/local.conf"
+REC="$HOME/.fleet/env-vars.json"; META="$HOME/.fleet/env-meta.json"
+[ -f "$REC" ] || echo '{}' > "$REC"; chmod 600 "$REC"
+[ -f "$META" ] || echo '{}' > "$META"
+
+vms() { if [ $# -gt 0 ]; then printf '%s\n' "$@"; else "$FLEET_BIN" vms; fi; }
+# The JSON a given VM should carry: explicit scope "all" or an array including that VM.
+# Fails closed if metadata is missing for a key (fleet-hhrd).
+subset() {
+  local vm=$1
+  jq -c --slurpfile meta "$META" --arg vm "$vm" '
+    $meta[0] as $m | to_entries
+    | map(select($m[.key].scope != null and ($m[.key].scope == "all" or ($m[.key].scope | type == "array" and index($vm)))))
+    | from_entries' "$REC"
+}
+push() {
+  local rc=0
+  for v in $(vms "$@"); do
+    local json b64 out
+    json=$(subset "$v")
+    if [ -z "$json" ]; then echo "$v: FAILED — could not build the subset" >&2; rc=1; continue; fi
+    b64=$(printf '%s' "$json" | base64 -w0)
+    if out=$("$FLEET_BIN" sh "$v" "bash ~/fleet/remote/push-env.sh --b64 $b64" 2>&1); then
+      echo "$v: $(printf '%s' "$out" | grep -m1 'wrote' | sed 's/^push-env: //')"
+    else
+      echo "$v: FAILED — remote push-env failed" >&2; rc=1
+    fi
+  done
+  # the hub keeps its own copy too: it runs the same lanes, watchdog and checks as every VM
+  local hout; hout=$(subset "$FLEET_HUB" | bash "$FLEET_DIR/remote/push-env.sh" 2>&1)
+  echo "$FLEET_HUB: $(printf '%s' "$hout" | grep -m1 wrote | sed 's/^push-env: //')"
+  return $rc
+}
+scope_of() { jq -r --arg n "$1" 'if .[$n].scope == null then "(unscoped)" elif (.[$n].scope | type) == "array" then .[$n].scope | join(",") else .[$n].scope end' "$META"; }
+
+cmd_list() {
+  printf '%-28s %-22s %s\n' NAME SCOPE "DESCRIPTION  (values are never shown)"
+  jq -r 'keys[]' "$REC" | while read -r n; do
+    printf '%-28s %-22s %s\n' "$n" "$(scope_of "$n")" "$(jq -r --arg n "$n" '.[$n].desc // ""' "$META")"
+  done
+  echo
+  echo "on each VM in ~/.fleet/env (names only):"
+  local target_vms=()
+  shift || true
+  if [ $# -gt 0 ]; then
+    readarray -t target_vms < <(vms "$@")
+  else
+    target_vms=("$FLEET_HUB")
+    while IFS= read -r line; do
+      [ -n "$line" ] && target_vms+=("$line")
+    done < <(vms)
+  fi
+  for v in "${target_vms[@]}"; do
+    if [ "$v" = "$FLEET_HUB" ]; then
+      have=$(
+        if [ ! -f "$HOME/.fleet/env" ]; then
+          echo "(missing ~/.fleet/env)"
+        else
+          b="# --- fleet env vars (hub-managed; edit with: fleet env set NAME=value) ---"
+          e="# --- end fleet env vars ---"
+          names=$(awk -v b="$b" -v e="$e" '$0==b{p=1;next} $0==e{p=0} p && /^export [A-Za-z_][A-Za-z0-9_]*=/{sub(/^export /, ""); sub(/=.*/, ""); vars=(vars ? vars ", " $0 : $0)} p && /^# secret: [A-Za-z_]/{n=$3; vars=(vars ? vars ", " n : n)} END{print vars}' "$HOME/.fleet/env")
+          if [ -n "$names" ]; then
+            echo "$names"
+          elif grep -qF "$b" "$HOME/.fleet/env"; then
+            echo "none"
+          else
+            echo "none (block missing)"
+          fi
+        fi
+      )
+    else
+      have=$("$FLEET_BIN" sh "$v" '
+        if [ ! -f ~/.fleet/env ]; then
+          echo "(missing ~/.fleet/env)"
+        else
+          b="# --- fleet env vars (hub-managed; edit with: fleet env set NAME=value) ---"
+          e="# --- end fleet env vars ---"
+          names=$(awk -v b="$b" -v e="$e" '\''$0==b{p=1;next} $0==e{p=0} p && /^export [A-Za-z_][A-Za-z0-9_]*=/{sub(/^export /, ""); sub(/=.*/, ""); vars=(vars ? vars ", " $0 : $0)} p && /^# secret: [A-Za-z_]/{n=$3; vars=(vars ? vars ", " n : n)} END{print vars}'\'' ~/.fleet/env)
+          if [ -n "$names" ]; then
+            echo "$names"
+          elif grep -qF "$b" ~/.fleet/env; then
+            echo "none"
+          else
+            echo "none (block missing)"
+          fi
+        fi
+      ' 2>/dev/null | tail -1)
+    fi
+    printf '  %-24s %s\n' "$v" "${have:-?}"
+  done
+}
+
+case "${1:-list}" in
+  list|"") cmd_list "$@";;
+  set)
+    shift; DESC=""; SCOPEARG="all"
+    pos=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --desc) DESC=${2:?--desc needs a value}; shift 2 ;;
+        --desc=*) DESC=${1#--desc=}; shift ;;
+        --scope) SCOPEARG=${2:?--scope needs a value}; shift 2 ;;
+        --scope=*) SCOPEARG=${1#--scope=}; shift ;;
+        *) pos+=("$1"); shift ;;
+      esac
+    done
+    [ ${#pos[@]} -gt 0 ] || { echo "usage: fleet env set NAME=value [--desc \"...\"] [--scope all|vm1,vm2]" >&2; exit 2; }
+    for kv in "${pos[@]}"; do
+      n=${kv%%=*}; v=${kv#*=}
+      [[ $n =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "not a valid variable name: $n" >&2; exit 2; }
+      [ "$n" = "$kv" ] && { echo "expected NAME=value, got: $kv" >&2; exit 2; }
+      jq --arg n "$n" --arg v "$v" '.[$n]=$v' "$REC" > "$REC.tmp" && mv "$REC.tmp" "$REC"
+      if [ "$SCOPEARG" = all ]; then jq --arg n "$n" --arg d "$DESC" --arg at "$(date -u +%FT%TZ)" '.[$n]={desc:$d,scope:"all",at:$at}' "$META" > "$META.tmp"
+      else jq --arg n "$n" --arg d "$DESC" --arg at "$(date -u +%FT%TZ)" --arg s "$SCOPEARG" '.[$n]={desc:$d,scope:($s|split(",")),at:$at}' "$META" > "$META.tmp"; fi
+      mv "$META.tmp" "$META"; chmod 600 "$META"
+      echo "set $n (scope $(scope_of "$n"))"
+    done
+    chmod 600 "$REC"; echo; push;;
+  unset)
+    shift; [ $# -gt 0 ] || { echo "usage: fleet env unset NAME" >&2; exit 2; }
+    for n in "$@"; do
+      jq --arg n "$n" 'del(.[$n])' "$REC" > "$REC.tmp" && mv "$REC.tmp" "$REC"
+      jq --arg n "$n" 'del(.[$n])' "$META" > "$META.tmp" && mv "$META.tmp" "$META"
+      echo "unset $n"
+    done
+    push;;
+  push) shift; push "$@";;
+  subset) shift; subset "${1:?vm}";;
+  *) echo "usage: fleet env [list|set NAME=value [--desc ...] [--scope all|vm,vm]|unset NAME|push [vm...]]" >&2; exit 2;;
+esac

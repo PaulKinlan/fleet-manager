@@ -1,0 +1,8 @@
+[Unit]
+Description=fleet autopilot (keep the project fleet progressing when idle)
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment=HOME=@HOME@
+ExecStart=/bin/bash -lc 'bash @HOME@/fleet/remote/autopilot.sh'

@@ -1,0 +1,10 @@
+[Unit]
+Description=fleet watchdog (deterministic supervisor of all fleet VMs)
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=900
+ExecStart=@NODE@ @HOME@/fleet/watchdog/watchdog.mjs

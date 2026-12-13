@@ -1,0 +1,722 @@
+#!/usr/bin/env bash
+# fleet — control plane for the exe.dev project fleet. Runs on the hub (fleet-manager).
+#
+#   fleet new <project> [owner/repo] [--cpu N] [--memory 16GB] [--disk 50GB]
+#                                   create <project>.exe.xyz, wire integrations, provision, start lanes
+#       --template <name> --host <id> --kind <kind>
+#                                   a NEW project: scaffold from templates/<name> using the
+#                                   templates/hosts/<id>.md profile, install both gates on the VM, then
+#                                   provision as usual. templates/README.md is the mechanism.
+#   fleet scaffold <project> [--template new-project] [--host <id>] [--kind <kind>] [--dir PATH] [--set KEY=value]...
+#                                   write the scaffold into a local repo and stop (no VM, no API call).
+#                                   --kind is the ARTEFACT KIND (`fleet-bopq`): web-service (default),
+#                                   non-web-service or library. It decides whether the scaffold gets the
+#                                   browser reporting contract (CSP + collector + private admin view) or only
+#                                   the trace/health/monitor contract. `fleet new --template` uses this; it is
+#                                   also how you probe a new host profile:
+#                                   `fleet scaffold probe --host newhost --dir /tmp/probe`.
+#   fleet sync <project|--all>      push ~/fleet to the VM and re-run provisioning (idempotent update)
+#   fleet ls                        fleet VMs + lane health
+#   fleet status <project>          lane roster, pending messages, provision log tail, bead summary
+#   fleet send <project> [lane] <text|->   message a lane (default: coord)
+#   fleet sh <project> <command...>        run a shell command on the VM (30s limit)
+#   fleet cost [--hours N]          spend: exe.dev credits (by model/VM) + every lane's tokens/cost
+#   fleet trace <project|hub> [lane] [-n 30] [--hours 2]   what lanes and sub-agents are doing
+#   fleet logs <project>            provisioning log
+#   fleet attach <project> [lane]   follow a lane live (its event log)
+#   fleet lanes <project> <start|stop|restart|list> [lane]
+#   fleet beads track <owner/repo> [name]   add a repo's beads DB to the dashboard master view (no VM needed)
+#   fleet hold <vm|all> <off|no-new-work|full> [hours=8] [reason]   explicit, expiring pause (landing continues unless full)
+#   fleet pool [list|show|new|resize|adopt]
+#                                   manage exe.dev warm VM pools
+#   fleet api <exe.dev command...>  raw exe.dev HTTPS API call (short-lived token)
+#   fleet rm <project> --yes        delete the VM and its fleet integrations
+set -euo pipefail
+FLEET_DIR=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+source "$FLEET_DIR/fleet.conf"; [ -f "$HOME/.fleet/local.conf" ] && source "$HOME/.fleet/local.conf"
+KEY=${FLEET_API_KEY_FILE:-$HOME/.ssh/exe_dev_api}
+
+die() { echo "fleet: $*" >&2; exit 1; }
+b64url() { tr -d '\n=' | tr '+/' '-_'; }
+
+# Short-lived (10 min) token scoped to exactly the commands the fleet needs.
+token() {
+  local cmds='["ls","new","rm","ssh","tag","whoami","integrations list","integrations add","integrations attach","integrations remove","integrations detach","integrations edit","integrations setup","help","ssh-key list","resize","restart","billing plan","billing usage","billing credits","billing credits usage","pool list","pool show","pool new","pool adopt","pool resize"]'
+  local p; p=$(jq -nc --argjson c "$cmds" --argjson e $(( $(date +%s) + 600 )) '{exp:$e,cmds:$c}')
+  local sig; sig=$(printf '%s' "$p" | ssh-keygen -Y sign -f "$KEY" -n v0@exe.dev 2>/dev/null) || die "cannot sign with $KEY"
+  echo "exe0.$(printf '%s' "$p" | base64 -w0 | b64url).$(echo "$sig" | sed '1d;$d' | b64url)"
+}
+
+# api <command string>  -> prints body; returns the remote exit code (X-Exe-Exit) or HTTP failure.
+api() {
+  local hdr body code exit_code
+  hdr=$(mktemp); body=$(mktemp)
+  code=$(curl -sS --max-time 40 -D "$hdr" -o "$body" -w '%{http_code}' -X POST https://exe.dev/exec \
+    -H "Authorization: Bearer $(token)" --data-binary "$1") || { rm -f "$hdr" "$body"; echo "fleet: exe.dev API call failed/timed out: ${1:0:60}" >&2; return 1; }
+  exit_code=$(grep -i '^x-exe-exit:' "$hdr" | tr -dc '0-9' || true)
+  cat "$body"; rm -f "$hdr" "$body"
+  [ "$code" = 200 ] || { echo >&2; echo "fleet: API HTTP $code for: ${1:0:80}" >&2; return 1; }
+  return "${exit_code:-0}"
+}
+
+# vm_token <target-vm> <ttl-seconds> <ctx-json>: HTTPS token for <target-vm>'s web ports (not the exe.dev API).
+vm_token() {
+  local p; p=$(jq -nc --argjson e $(( $(date +%s) + $2 )) --argjson c "$3" '{exp:$e,ctx:$c}')
+  local sig; sig=$(printf '%s' "$p" | ssh-keygen -Y sign -f "$KEY" -n "v0@$1.exe.xyz" 2>/dev/null) || die "cannot sign"
+  echo "exe0.$(printf '%s' "$p" | base64 -w0 | b64url).$(echo "$sig" | sed '1d;$d' | b64url)"
+}
+
+# Give a project VM a 30-day token to reach the hub mailbox; ctx carries its (signed) identity.
+push_hub_token() {
+  local p=$1 t; t=$(vm_token "$FLEET_HUB" $((30*86400)) "$(jq -nc --arg v "$p" '{fleet_vm:$v}')")
+  vmsh "$p" "mkdir -p ~/.fleet/tokens && umask 077 && echo $t > ~/.fleet/tokens/$FLEET_HUB && echo ok" >/dev/null
+}
+
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }       # single-quote for the exe.dev lobby lexer
+vmsh() { local vm=$1; shift; api "ssh $vm $(sq "$*")"; }   # run a shell command on a VM
+
+valid_name() { [[ $1 =~ ^[a-z][a-z0-9-]{1,40}$ ]] || die "bad project name '$1' (lowercase, digits, dashes)"; }
+
+has_integration() { api "integrations list --json" | jq -e --arg n "$1" 'map(select(.name==$n))|length>0' >/dev/null; }
+
+wire_integrations() {
+  local p=$1 repo=$2
+  # hub -> project mailbox
+  if ! has_integration "fl-$p"; then api "integrations add http-proxy --name fl-$p --target https://$p.exe.xyz:$FLEET_INBOX_PORT/ --peer --attach vm:$FLEET_HUB" >/dev/null && echo "  peer fl-$p (hub -> $p)"; fi
+  # every fleet VM -> hub mailbox (one integration, attached by tag)
+  if ! has_integration "fl-$FLEET_HUB"; then api "integrations add http-proxy --name fl-$FLEET_HUB --target https://$FLEET_HUB.exe.xyz:$FLEET_INBOX_PORT/ --peer --attach tag:$FLEET_TAG" >/dev/null && echo "  peer fl-$FLEET_HUB (tag:$FLEET_TAG -> hub)"; fi
+  # BYOK model integrations (deepseek/zai/kimi/qwen) for every fleet VM
+  local li; for li in $FLEET_LLM_INTEGRATIONS; do
+    api "integrations list --json" | jq -e --arg n "$li" --arg t "tag:$FLEET_TAG" '.[]|select(.name==$n)|.attachments|index($t)' >/dev/null \
+      || { api "integrations attach $li tag:$FLEET_TAG" >/dev/null && echo "  llm $li -> tag:$FLEET_TAG"; }
+  done
+  # project repo: read/write as the configured GitHub user, only on this VM
+  if [ -n "$repo" ]; then
+    if ! has_integration "gh-$p"; then
+      if api "integrations add github --name gh-$p --repository $repo --act-as-user --attach vm:$p" >/dev/null; then
+        echo "  github gh-$p ($repo, act-as-user)"
+      else
+        echo "  WARN: github integration for $repo failed. Install the exe.dev GitHub App on that repo, then: fleet sync $p" >&2
+      fi
+    # it may exist already (e.g. created by `fleet beads track` for the hub): make sure the VM has it too
+    elif ! api "integrations list --json" | jq -e --arg n "gh-$p" --arg v "vm:$p" '.[]|select(.name==$n)|.attachments|index($v)' >/dev/null; then
+      api "integrations attach gh-$p vm:$p" >/dev/null && echo "  github gh-$p attached to vm:$p"
+    fi
+  fi
+}
+
+check_prompts() {
+  local sz; sz=$(wc -c < "$FLEET_DIR/roles/common.md")
+  # Soft advisory at 16 KB, hard limit at 64 KB.
+  [ "$sz" -le 16384 ] || echo "note: roles/common.md is ${sz} bytes (advisory target 16384; hard limit 65536). It is in every lane's prompt, so prefer moving detail to roles/lessons.md." >&2
+  [ "$sz" -le 65536 ] || die "roles/common.md is ${sz} bytes (hard limit 65536): it goes into every lane's prompt. Move detail to roles/lessons.md."
+}
+
+# archive/ is the hub dashboard's own data (the usage history of deleted VMs, ~800KB of JSON): only the
+# hub's dashboard reads it, so it stays out of the per-VM bundle.
+bundle() { tar -C "$HOME" --exclude=.git --exclude=.beads --exclude='*.log' --exclude=node_modules --exclude=fleet/archive -czf - fleet | base64 -w0; }
+
+push_bundle() { check_prompts # chunked: each exe.dev API call body must stay < 64KB
+  local p=$1 b i=0 n chunk; b=$(bundle)
+  n=$(( (${#b} + 49999) / 50000 ))
+  vmsh "$p" "rm -f /tmp/.fleet-bundle.b64" >/dev/null
+  while [ $i -lt $n ]; do
+    chunk=${b:$((i*50000)):50000}
+    vmsh "$p" "echo $chunk >> /tmp/.fleet-bundle.b64" >/dev/null || { echo "bundle chunk $i failed for $p" >&2; return 1; }
+    i=$((i+1))
+  done
+  grep -q pushed <<<"$(vmsh "$p" "tr -d '\\n' < /tmp/.fleet-bundle.b64 | base64 -d | tar -xz -C \$HOME && rm -f /tmp/.fleet-bundle.b64 && echo pushed")" || { echo "bundle extract failed on $p" >&2; return 1; }
+}
+
+provision() {
+  local p=$1 repo=$2
+  local caller="${FLEET_PROVISION_CALLER:-bin/fleet sync (hub pid $$, user $(id -un), host $(hostname))}"
+  vmsh "$p" "mkdir -p ~/.fleet && FLEET_PROVISION_CALLER='$caller' setsid nohup bash ~/fleet/remote/provision.sh $p $repo < /dev/null >/dev/null 2>&1 & echo started" >/dev/null || echo "  ($p: launch call timed out; provisioning usually started anyway; check: fleet logs $p)" >&2; return 0
+}
+
+wait_ssh() {
+  local p=$1 i
+  for i in $(seq 1 30); do vmsh "$p" true >/dev/null 2>&1 && return 0; sleep 5; done
+  die "$p did not become reachable"
+}
+
+push_shared_env() {
+  local p=$1
+  if [ -s "$HOME/.fleet/env-vars.json" ]; then
+    local env_json b64 env_out
+    if [ -x "$FLEET_DIR/bin/fleet-env" ]; then
+      if ! env_json=$("$FLEET_DIR/bin/fleet-env" subset "$p" 2>/dev/null); then
+        echo "$p: WARN: could not generate env-vars subset for $p; skipping env push" >&2
+        return 1
+      fi
+    else
+      echo "$p: WARN: fleet-env not found at $FLEET_DIR/bin/fleet-env; skipping env push" >&2
+      return 1
+    fi
+    if [ -n "$env_json" ]; then
+      b64=$(printf '%s' "$env_json" | base64 -w0)
+      if env_out=$(vmsh "$p" "bash ~/fleet/remote/push-env.sh --b64 $b64" 2>&1); then
+        echo "$p: shared env vars applied ($(printf '%s' "$env_out" | grep -m1 'wrote' | sed 's/^push-env: //'))"
+      else
+        echo "$p: WARN: shared env vars push failed" >&2
+        return 1
+      fi
+    fi
+  fi
+  return 0
+}
+
+project_repo() { vmsh "$1" 'cat ~/.fleet/repo 2>/dev/null' 2>/dev/null || true; }
+
+# install_check_conf <vm> <local repo dir>: put the repo's tools/check.conf at ~/.fleet/check.conf on the VM,
+# but only if the repo has one. A repo scaffolded from a template does; an ADOPTED repo is left alone (its
+# gate is whatever that project already settled on, and roles/common.md says fix the shape, not the gate).
+install_check_conf() {
+  local p=$1 dir=$2 f="$2/tools/check.conf"
+  [ -f "$f" ] || return 0
+  [[ "$p" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "  ERROR: invalid VM name for config owner: $p" >&2; return 1; }
+  # push_bundle tars canonical ~/fleet, not an arbitrary invoking worktree.
+  # Refuse version skew: the VM must receive the SAME backup policy tested here.
+  [ -f "$FLEET_DIR/remote/check-conf-atomic.sh" ] &&
+    cmp -s "$FLEET_DIR/remote/check-conf-atomic.sh" "$HOME/fleet/remote/check-conf-atomic.sh" || {
+      echo "  ERROR: canonical fleet bundle has a different check-conf writer; land/sync it first" >&2; return 1;
+    }
+  local b64 out; b64=$(base64 -w0 < "$f")
+  # The bundle is already on the VM, but its project repo has not been cloned.
+  # The shared writer stamps its future git-common-dir owner and saves the old
+  # machine-global config BEFORE swapping; this is the only record of what a
+  # brand-new VM had before provisioning touched it (fleet-qe89h).
+  out=$(vmsh "$p" "bash ~/fleet/remote/check-conf-atomic.sh --base64 '$b64' '$p'") \
+    || { echo "  ERROR: could not install ~/.fleet/check.conf on $p (the repo has one at tools/check.conf)" >&2; return 1; }
+  printf '%s\n' "$out"
+  echo "  gates installed on $p: ~/.fleet/check.conf"
+}
+
+# ---------------------------------------------------------------------------------------------------
+# Scaffolding a NEW project from a template. The mechanism, and how to add a host, is templates/README.md:
+#
+#   * templates/<name>/ is a real repo tree with `{{PLACEHOLDER}}`s in it;
+#   * templates/hosts/<id>.md is ONE file per platform, whose fenced yaml block supplies every
+#     `{{HOST_<KEY>}}` value - so a new platform, or a new best practice for an existing one, is one new
+#     profile file and ZERO edits here or in the template;
+#   * templates/hosts/required-keys.txt is the single definition of the keys a profile must declare, read by
+#     this code, by tests/project-template.test.sh and by templates/hosts/README.md - the same "define the
+#     vocabulary once" rule as bin/fleet-verdict-words.sh (fleet-fudl).
+#
+# Fail-closed on purpose: a missing host key, a placeholder nothing supplies, or a leftover `{{...}}` all
+# abort. A scaffold that ships a placeholder hundreds of agents read as prose is worse than no scaffold.
+scaffold_py() { python3 - "$@" <<'PY'
+import json, os, re, shutil, subprocess, sys
+
+def die(msg):
+    sys.stderr.write("fleet scaffold: %s\n" % msg)
+    sys.exit(1)
+
+src, dst, hostfile, reqfile, extra_json, force, if_absent = sys.argv[1:8]
+extra = json.loads(extra_json)
+
+def parse_host(path):
+    try:
+        txt = open(path, encoding="utf-8").read()
+    except OSError as e:
+        die("cannot read host profile %s: %s" % (path, e))
+    m = re.search(r"```yaml[ \t]*\n(.*?)```", txt, re.S)
+    if not m:
+        die("%s has no ```yaml block; that block IS the machine-readable half of a host profile "
+            "(templates/hosts/README.md)" % path)
+    vals = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, val = line.partition(":")
+        if sep:
+            vals[key.strip()] = val.strip()
+    return vals
+
+required = [l.strip() for l in open(reqfile, encoding="utf-8")
+            if l.strip() and not l.strip().startswith("#")]
+
+host_vals = parse_host(hostfile)
+missing = [k for k in required if not host_vals.get(k)]
+if missing:
+    die("host profile %s does not declare: %s" % (hostfile, ", ".join(missing)))
+
+subs = dict(extra)
+for k, v in host_vals.items():
+    subs["HOST_" + re.sub(r"[^A-Za-z0-9]", "_", k).upper()] = v
+
+# Keys that legitimately have no answer yet. Anything else unset is refused rather than shipped as a TODO:
+# a typo'd placeholder that quietly becomes prose is exactly the failure this refuses.
+TODOABLE = {"MISSION", "AUDIENCE", "FIRST_MILESTONE"}
+
+if os.path.exists(dst) and os.listdir(dst):
+    if if_absent:
+        print("SCAFFOLD skip dir=%s (already exists; keeping it)" % dst)
+        sys.exit(0)
+    if not force:
+        die("%s exists and is not empty; use --force to overwrite it, or --dir elsewhere" % dst)
+    for name in os.listdir(dst):
+        if name == ".git":
+            continue
+        path = os.path.join(dst, name)
+        shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.remove(path)
+os.makedirs(dst, exist_ok=True)
+shutil.copytree(src, dst, dirs_exist_ok=True)
+
+# From here on we own dst. A refused placeholder must not leave half a scaffold behind for the next agent to
+# trust, so a failure removes what we just wrote. (atexit runs on sys.exit, which is how die() leaves.)
+_ok = False
+import atexit
+
+def _cleanup():
+    if not _ok:
+        shutil.rmtree(dst, ignore_errors=True)
+        sys.stderr.write("fleet scaffold: removed the partial scaffold at %s\n" % dst)
+
+atexit.register(_cleanup)
+
+used, todos = set(), []
+pat = re.compile(r"\{\{([^{}]*)\}\}")
+
+def subst(m):
+    key = m.group(1).strip()
+    used.add(key)
+    if subs.get(key):
+        return subs[key]
+    if key in TODOABLE:
+        todos.append(key)
+        return "TODO(founder): " + key.lower().replace("_", "-")
+    if key.startswith("HOST_"):
+        die("the template uses {{%s}} but the host profile does not supply `%s`; add it to %s"
+            % (key, key[5:].lower(), hostfile))
+    die("the template uses {{%s}} but nothing supplies it: pass --set %s=..., or add the key to %s if it is "
+        "a host-owned value" % (key, key, hostfile))
+
+files = 0
+for root, dirs, names in os.walk(dst):
+    dirs[:] = [d for d in dirs if d != ".git"]
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            txt = open(path, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        out = pat.sub(subst, txt)
+        if out != txt:
+            open(path, "w", encoding="utf-8").write(out)
+            files += 1
+
+for root, dirs, names in os.walk(dst):
+    dirs[:] = [d for d in dirs if d != ".git"]
+    for name in names:
+        path = os.path.join(root, name)
+        try:
+            txt = open(path, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "{{" in txt or "}}" in txt:
+            die("%s still contains a placeholder after substitution - a template bug"
+                % os.path.relpath(path, dst))
+
+unused = sorted(set(extra) - used)
+if unused:
+    sys.stderr.write("fleet scaffold: note: %s supplied but unused by this template\n" % ", ".join(unused))
+
+project = subs["PROJECT"]
+branch = subs.get("DEFAULT_BRANCH", "main")
+env = dict(os.environ)
+env.setdefault("GIT_AUTHOR_NAME", "fleet")
+env.setdefault("GIT_AUTHOR_EMAIL", "fleet@exe.dev")
+env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
+env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
+subprocess.run(["git", "-C", dst, "init", "-q", "-b", branch], check=True, env=env)
+subprocess.run(["git", "-C", dst, "add", "-A"], check=True, env=env)
+msg = """scaffold: %s from templates/new-project --host %s --kind %s
+
+What this repo starts with, and why it is shaped this way:
+  * a FAST tier and a FULL tier, both installed into ~/.fleet/check.conf, with affected-only selection and a
+    fail-loud unmapped case (docs/speed.md R2/R3/R5/R14 - a repo with no fast tier is a defect);
+  * the review path (one cross-family review, one verdict, a round limit) and the landing path
+    (merge-queue -> merger) wired from the FIRST change, not a milestone to switch on later (R9-R13);
+  * the artefact KIND, recorded in src/obs/config.ts: it decides whether this repo carries the browser
+    reporting contract (CSP + collector + private admin view) or only the trace/health/monitor contract
+    (fleet-bopq, docs/observability.md);
+  * every constraint in AGENTS.md cited to a fleet source: a lesson, a station, a doc or a bead.
+
+Host profile: templates/hosts/%s.md - the operative values are AGENTS.md section 2, read the profile for the
+reasoning and the provenance of each claim.
+Next: bash tools/first-beads.sh, then replace the placeholder slice (AGENTS.md section 11).
+""" % (project, subs["HOST_ID"], subs["KIND"], subs["HOST_ID"])
+subprocess.run(["git", "-C", dst, "commit", "-q", "-m", msg], check=True, env=env)
+_ok = True
+print("SCAFFOLD ok dir=%s host=%s kind=%s files=%d todos=%d"
+      % (dst, subs["HOST_ID"], subs["KIND"], files, len(set(todos))))
+PY
+}
+
+# cmd_scaffold <project> [--template NAME] [--host ID] [--dir PATH] [--set KEY=value] [--force] [--if-absent]
+cmd_scaffold() {
+  local p=${1:-}; [ -n "$p" ] || die "usage: fleet scaffold <project> [--template new-project] [--host <id>] [--dir PATH] [--set KEY=value]..."
+  shift; valid_name "$p"
+  # Not $HOME/work/<project>: ~/work is a shared scratch directory (arch/, cft/, design-demo/ live there), and
+  # a project named after one of those would silently "skip, already exists".
+  local template=new-project host="" kind="" dir="$HOME/work/scaffolds/$p" force=0 if_absent=0
+  local -a sets=()
+  while [ $# -gt 0 ]; do case $1 in
+    --template)  template=${2:?--template needs a name}; shift 2;;
+    --host)      host=${2:?--host needs a profile id}; shift 2;;
+    --kind)      kind=${2:?--kind needs web-service, non-web-service or library}; shift 2;;
+    --dir)       dir=${2:?--dir needs a path}; shift 2;;
+    --set)       sets+=("${2:?--set needs KEY=value}"); shift 2;;
+    --force)     force=1; shift;;
+    --if-absent) if_absent=1; shift;;
+    *) die "scaffold: unknown argument '$1'";;
+  esac; done
+  local tdir="$FLEET_DIR/templates/$template"
+  [ -d "$tdir" ] || die "no templates/$template in $FLEET_DIR/templates"
+  if [ -z "$host" ]; then
+    local profs; profs=$(ls "$FLEET_DIR/templates/hosts"/*.md 2>/dev/null | grep -v '/README\.md$' | xargs -r -n1 basename | sed 's/\.md$//')
+    if [ "$(printf '%s\n' $profs | grep -c .)" = 1 ]; then host=$profs
+    else die "choose a host: fleet scaffold $p --host <$(printf '%s|' $profs | sed 's/|$//')>"; fi
+  fi
+  local hostfile="$FLEET_DIR/templates/hosts/$host.md"
+  [ -f "$hostfile" ] || die "no host profile templates/hosts/$host.md (shipped: $(ls "$FLEET_DIR/templates/hosts" | grep -v README | sed 's/\.md$//' | tr '\n' ' '))"
+  [ -f "$FLEET_DIR/templates/hosts/required-keys.txt" ] || die "templates/hosts/required-keys.txt is missing - it is the key list every profile is checked against"
+
+  local owner="${FLEET_GH_OWNER:-your-org}" repo="${FLEET_GH_OWNER:-your-org}/$p" sets_json='{}'
+  # The ARTEFACT KIND is a fleet decision recorded in the repo ADR before a scaffold (`fleet-bopq`), and it
+  # is the one thing that decides whether this repo carries a browser reporting contract. Defaulted, because
+  # a web service on a web host is the common case, and VALIDATED here: a typo that reached a repo as prose
+  # is exactly what the scaffold's fail-closed rule exists to prevent (`src/obs/config.ts` refuses an
+  # unknown kind at run time, but failing at scaffold time costs a message instead of a repo).
+  [ -n "$kind" ] || kind=web-service
+  case $kind in
+    web-service|non-web-service|library) ;;
+    *) die "scaffold: --kind must be web-service, non-web-service or library (got '$kind')";;
+  esac
+  sets+=("KIND=$kind")
+  if [ "${#sets[@]}" -gt 0 ]; then
+    # `from_entries`, not `add`: `capture` returns `{k,v}`, and `add` over a list of those MERGES them into a
+    # single `{k,v}` object - so every `--set KEY=value` was silently dropped and the scaffold fell back to
+    # `TODO(founder): key`. Measured on jq 1.7 (2026-10-13): `--set` produced no substitution at all, and no
+    # test covered it because the only keys it was used for are TODOABLE. The shape below is the one that
+    # works; tests/project-template.test.sh now asserts it (B18).
+    # NUL-delimited, not line-delimited: a `--set` VALUE may contain a newline (a MISSION that is two
+    # sentences, say), and splitting on \n truncated it at the first one - or, if the continuation happened to
+    # contain an `=`, invented a second KEY=value pair out of it. Found in review (fleet-rs5x); jq's -s reads
+    # the raw stream, NULs included, so `split("\u0000")` is the delimiter that cannot appear in an argument.
+    sets_json=$(printf '%s\0' "${sets[@]}" \
+      | jq -R -s 'split("\u0000") | map(select(length>0)) | map(capture("^(?<k>[^=]+)=(?<v>(?s).*)$") | {key: .k, value: .v}) | from_entries')
+  fi
+  sets_json=$(jq -nc --argjson s "$sets_json" --arg project "$p" --arg owner "$owner" --arg repo "$repo" \
+    --arg date "$(date -u +%F)" --arg branch "${FLEET_DEFAULT_BRANCH:-main}" \
+    '$s + {PROJECT:$project, OWNER:$owner, REPO:$repo, SCAFFOLD_DATE:$date, DEFAULT_BRANCH:$branch}')
+
+  scaffold_py "$tdir" "$dir" "$hostfile" "$FLEET_DIR/templates/hosts/required-keys.txt" \
+    "$sets_json" "$force" "$if_absent" || die "scaffolding $p failed (nothing was provisioned)"
+  echo "  next: create $repo on GitHub with the exe.dev GitHub App installed, then"
+  echo "        git -C $dir remote add origin <repo-url> && git -C $dir push -u origin main"
+  echo "        on the VM: bash tools/first-beads.sh   (fills the five first work items)"
+  return 0
+}
+
+cmd_new() {
+  local p=${1:-}; [ -n "$p" ] || die "usage: fleet new <project> [owner/repo] [--cpu N] [--memory X] [--disk X]"; shift
+  valid_name "$p"
+  local repo=""; if [ $# -gt 0 ] && [[ $1 != --* ]]; then repo=$1; shift; elif [ -n "${FLEET_GH_OWNER:-}" ]; then repo="$FLEET_GH_OWNER/$p"; else die "specify owner/repo or set FLEET_GH_OWNER in ~/.fleet/local.conf"; fi
+  repo=${repo#https://github.com/}; repo=${repo%.git}
+  # --template/--host/--kind belong to us; everything else is an exe.dev `new` option and is forwarded verbatim.
+  local tpl="" host="" kind="" sdir=""; local -a rest=()
+  while [ $# -gt 0 ]; do case $1 in
+    --template) tpl=${2:?--template needs a name}; shift 2;;
+    --host)     host=${2:?--host needs a profile id}; shift 2;;
+    --kind)     kind=${2:?--kind needs web-service, non-web-service or library}; shift 2;;
+    *)          rest+=("$1"); shift;;
+  esac; done
+  set -- ${rest[@]+"${rest[@]}"}
+  [ "$p" != "$FLEET_HUB" ] || die "refusing to recreate the hub"
+  # The LOCAL repo comes first, before anything costs money or touches a VM: a scaffold that fails must cost
+  # a message, never half a VM. `--if-absent` keeps a checkout an operator (or an earlier run) already made.
+  if [ -n "$tpl" ]; then
+    sdir="$HOME/work/scaffolds/$p"
+    local -a sargs=(--template "$tpl" --dir "$sdir" --if-absent)
+    [ -n "$host" ] && sargs+=(--host "$host")
+    [ -n "$kind" ] && sargs+=(--kind "$kind")
+    cmd_scaffold "$p" "${sargs[@]}"
+    echo "  scaffolded $sdir - create $repo on GitHub (with the exe.dev GitHub App installed) and push it"
+  fi
+  if api "ls --json" | jq -e --arg n "$p" '.vms|map(select(.vm_name==$n))|length>0' >/dev/null; then
+    echo "VM $p exists — wiring + re-provisioning"
+  else
+    echo "Creating VM $p ($repo) ..."
+    # Disk is billed on USAGE above the pool's allowance, not on size (exe.dev `help resize`), and growing it
+    # later needs a restart: project-vm hit 99% of the 25 GB default on 2026-12-12 with three worktrees and a
+    # pnpm store. So new VMs start at FLEET_NEW_DISK unless --disk is given.
+    case " $* " in *" --disk"*) ;; *) set -- "$@" --disk="${FLEET_NEW_DISK:-100GB}";; esac
+    api "new --name $p --tag $FLEET_TAG --no-email --comment $(sq "fleet: $repo") $*" >/dev/null || die "new failed"
+  fi
+  wire_integrations "$p" "$repo"
+  wait_ssh "$p"
+  push_bundle "$p" || die "bundle push failed on $p"
+  push_hub_token "$p" || die "hub token push failed on $p"
+  FLEET_AUTH_VMS=$p bash "$FLEET_DIR/remote/auth-broker.sh" || echo "warning: subscription credentials not pushed to $p yet (auth-broker timer will retry)"
+  push_shared_env "$p" || die "shared env vars push failed on $p"
+  if [ -n "$sdir" ]; then
+    install_check_conf "$p" "$sdir" || die "gate config install failed on $p; refusing to provision with an unknown first gate"
+  fi
+  FLEET_PROVISION_CALLER="bin/fleet new $p (hub pid $$, user $(id -un), host $(hostname))" provision "$p" "$repo"
+  echo "Provisioning $p in the background."
+  echo "  follow:  fleet logs $p        lanes: fleet status $p"
+  echo "  watch:   fleet attach $p coord"
+}
+
+# ---- tooling sync and drift check (fleet-crng) ----------------------------------------------------
+# THE BUG THIS EXISTS FOR (found 2026-10-11 by the hub coord, verified by Shelley): every project VM was
+# running a STALE copy of ~/fleet. remote/lanes.sh was 258 lines on the VMs and 442 on main, and the guard
+# that stops a lane running `lanes.sh tail` - the thing that had just wedged mwg-train's coord for 36
+# minutes - was on no VM at all. Four VMs checked, four identical and stale. So fixes we land live on main
+# and may never reach the VMs, and nothing reported the mix.
+#
+# WHY NOT `fleet sync`: that re-provisions every VM and is known to transiently break git auth on several
+# at once, misattributing each VM's failure to itself (fleet-dsd0). This is the narrow half: push the
+# tooling tree and verify it by CONTENT, which is the only check that can see a partial push, a skipped
+# file, or a VM that silently kept an old copy - a commit id cannot, because the VMs have no .git.
+TOOLING_FILES="$HOME/.fleet/tooling-files.txt"
+tooling_manifest() {
+  # The files a VM actually executes: bin/, remote/, watchdog/, inbox/, dashboard/, vmui/, sdk-host/,
+  # roles/, systemd/ and fleet.conf. Not node_modules, not docs, not tests (tests run on the hub).
+  ( cd "$FLEET_DIR" && for d in bin remote watchdog inbox dashboard vmui sdk-host roles systemd; do
+      [ -d "$d" ] && find "$d" -type f \( -name '*.sh' -o -name '*.mjs' -o -name '*.js' -o -name '*.py' -o -name '*.md' -o -name '*.service' -o -name '*.timer' \) ! -path '*node_modules*'
+    done
+    [ -f fleet.conf ] && echo fleet.conf ) | sort
+}
+tooling_hashes() {   # sha256 of each tracked file, as "<hash> <path>", FROM A REVISION
+  # The reference must be a committed revision, not the hub's working tree: while enabling this I compared
+  # against my own checked-out feature branch and every VM read as "stale" for files that had not landed
+  # yet - a drift report that cries wolf on unlanded work would be worse than none. Default: origin/main,
+  # which is what "the fleet's tooling" means; override with FLEET_TOOLING_REF for a specific revision.
+  local ref=${FLEET_TOOLING_REF:-origin/main}
+  if git -C "$FLEET_DIR" rev-parse --verify -q "$ref" >/dev/null 2>&1; then
+    ( cd "$FLEET_DIR" && tooling_manifest | while IFS= read -r f; do
+        h=$(git show "$ref:$f" 2>/dev/null | sha256sum | cut -c1-16)
+        [ -n "$h" ] && printf '%s %s\n' "$h" "$f"
+      done )
+  else
+    ( cd "$FLEET_DIR" && tooling_manifest | while IFS= read -r f; do
+        [ -f "$f" ] && printf '%s %s\n' "$(sha256sum "$f" | cut -c1-16)" "$f"
+      done )
+  fi
+}
+cmd_tooling() {
+  local sub=${1:-status}; shift 2>/dev/null || true
+  case "$sub" in
+    manifest) tooling_manifest ;;
+    check|status)
+      local targets=("$@"); [ ${#targets[@]} -eq 0 ] && mapfile -t targets < <(fleet_vms)
+      local ref; ref=$(mktemp); tooling_hashes > "$ref"
+      local bad=0
+      for p in "${targets[@]}"; do
+        if [ "$p" = "$FLEET_HUB" ]; then printf '%-26s %s\n' "$p" "hub (this tree is the reference)"; continue; fi
+        local b64; b64=$(base64 -w0 "$ref")
+        local out; out=$(vmsh "$p" "mkdir -p ~/.fleet && echo $b64 | base64 -d > /tmp/.fleet-ref && cd \$HOME/fleet 2>/dev/null || exit 3; s=0; m=0; n=0; while read -r h f; do n=\$((n+1)); if [ ! -f \"\$f\" ]; then m=\$((m+1)); continue; fi; [ \"\$(sha256sum \"\$f\" | cut -c1-16)\" != \"\$h\" ] && { s=\$((s+1)); [ \$s -le 4 ] && echo \"  STALE \$f\"; }; done < /tmp/.fleet-ref; echo \"stale=\$s missing=\$m of \$n\"; rm -f /tmp/.fleet-ref" 2>/dev/null)
+        local n; n=$(printf '%s' "$out" | grep -o 'stale=[0-9]*' | cut -d= -f2)
+        if [ -z "$n" ]; then printf '%-26s %s\n' "$p" "UNREACHABLE or no ~/fleet (cannot check)"; bad=$((bad+1)); continue; fi
+        [ "$n" != "0" ] && bad=$((bad+1))
+        # A CLEAN CHECK IS A VERIFICATION, so record it: the stamp is what the watchdog and every reader use
+        # to see how old a VM's fleet code is. Writing it here means drift reporting works without pushing
+        # 1.2 MB at a VM whose files are already correct (which is what `sync` must do).
+        if [ "$n" = "0" ]; then
+          local nf; nf=$(tooling_manifest | wc -l)
+          vmsh "$p" "mkdir -p ~/.fleet && jq -nc --arg at \"$(date -u +%FT%TZ)\" --argjson files $nf '{at:\$at, files:\$files, stale:0, by:\"fleet tooling check\"}' > ~/.fleet/tooling.json" >/dev/null 2>&1
+        fi
+        printf '%-26s %s\n' "$p" "$(printf '%s' "$out" | tail -1)"
+        printf '%s' "$out" | grep '  STALE' | head -4
+      done
+      rm -f "$ref"
+      [ "$bad" -eq 0 ] || printf '\nfleet tooling: %s VM(s) drifted. Fix: fleet tooling sync <vm> ...\n' "$bad" >&2
+      return $bad ;;
+    push|sync)
+      local targets=("$@"); [ ${#targets[@]} -eq 0 ] && { echo "usage: fleet tooling sync <vm> ...   (refusing to push to every VM implicitly; check first with 'fleet tooling check')" >&2; return 2; }
+      local rc=0
+      for p in "${targets[@]}"; do
+        [ "$p" = "$FLEET_HUB" ] && { printf '%-26s %s\n' "$p" "hub: nothing to push"; continue; }
+        if push_bundle "$p"; then
+          # verify by content, not by the push's exit code
+          local ref; ref=$(mktemp); tooling_hashes > "$ref"
+          local b64; b64=$(base64 -w0 "$ref")
+          local out; out=$(vmsh "$p" "echo $b64 | base64 -d > /tmp/.fleet-ref; cd \$HOME/fleet; s=0; while read -r h f; do [ -f \"\$f\" ] && [ \"\$(sha256sum \"\$f\" | cut -c1-16)\" != \"\$h\" ] && s=\$((s+1)); done < /tmp/.fleet-ref; echo \$s; rm -f /tmp/.fleet-ref" 2>/dev/null | tail -1)
+          rm -f "$ref"
+          if [ "$out" = "0" ]; then
+            # Record the verified revision on the VM, so any reader (the watchdog, the UI, the coord) can
+            # see how old this tooling is rather than guessing (fleet-crng).
+            local nf; nf=$(tooling_manifest | wc -l)
+            vmsh "$p" "mkdir -p ~/.fleet && jq -nc --arg at \"$(date -u +%FT%TZ)\" --argjson files $nf --argjson stale 0 '{at:\$at, files:\$files, stale:\$stale, by:\"fleet tooling sync\"}' > ~/.fleet/tooling.json" >/dev/null 2>&1
+            # COPYING A FILE IS NOT DEPLOYING IT. Every fleet service loads its code at start: a sync that
+            # only writes files leaves fleet-inbox, fleet-vmui and the SDK lane host (all lanes at once)
+            # running yesterday's code, so the VM has the fix on disk and does not run it. Measured
+            # 2026-10-11: voicebox had the new inbox/status.mjs on disk while fleet-inbox had been up since
+            # the previous day, which is how a drift fix can look applied and change nothing.
+            # Only restart what actually reads what changed, and only when the content really changed.
+            vmsh "$p" "sudo systemctl restart fleet-inbox >/dev/null 2>&1 || true; sudo systemctl restart fleet-vmui >/dev/null 2>&1 || true; systemctl is-active -q fleet-sdk-host && sudo systemctl restart fleet-sdk-host >/dev/null 2>&1 || true" >/dev/null 2>&1
+            printf '%-26s %s\n' "$p" "in sync (verified by content); services restarted"
+          else printf '%-26s %s\n' "$p" "PUSHED BUT $out file(s) still differ - re-run, or check disk/permissions"; rc=1; fi
+        else printf '%-26s %s\n' "$p" "push FAILED"; rc=1; fi
+      done
+      return $rc ;;
+    *) echo "usage: fleet tooling [check [vm...] | sync <vm>... | manifest]" >&2; return 2 ;;
+  esac
+}
+
+cmd_sync() {
+  local targets=("$@") jobs=1 rc=0
+  # Bounded parallelism: `fleet sync --all -j 3`. Unbounded sync bursts (20+ concurrent VM API calls and
+  # ssh sessions) are what took the hub to load 9-14 and inflated every benchmark run on it (2026-10-09).
+  if [ "${1:-}" = -j ]; then jobs=${2:?}; shift 2; fi
+  [ "${1:-}" = --all ] && mapfile -t targets < <(fleet_vms)
+  if [ "$jobs" -gt 1 ]; then
+    printf '%s\n' "${targets[@]}" | xargs -r -P "$jobs" -I{} "$FLEET_DIR/bin/fleet" sync {}
+    return
+  fi
+  for p in "${targets[@]}"; do
+    local repo; repo=$(project_repo "$p")
+    wire_integrations "$p" "$repo" >/dev/null
+    if ! { push_bundle "$p" && push_hub_token "$p"; }; then
+      echo "$p: FAILED — could not push bundle or hub token; skipping provision" >&2
+      rc=1
+      continue
+    fi
+    FLEET_AUTH_VMS=$p bash "$FLEET_DIR/remote/auth-broker.sh" >/dev/null 2>&1 || true
+    # shared env vars come from the hub record: pushed before provisioning so provision.sh and new lanes see them
+    if ! push_shared_env "$p"; then
+      echo "$p: FAILED — could not push shared env vars; skipping provision" >&2
+      rc=1
+      continue
+    fi
+    FLEET_PROVISION_CALLER="bin/fleet sync $p (hub pid $$, user $(id -un), host $(hostname))" provision "$p" "$repo" && echo "$p: re-provisioning ($repo)"
+  done
+  return $rc
+}
+
+# fleet VMs = VMs the hub has a peer mailbox integration for.
+fleet_vms() { api "integrations list --json" | jq -r '.[].name|select(startswith("fl-"))|ltrimstr("fl-")' | grep -vx "$FLEET_HUB" || true; }
+
+cmd_ls() {
+  local vms; vms=$(api "ls --json")
+  printf '%-22s %-9s %-5s %s\n' VM STATUS CPU LANES
+  for v in $(echo "$vms" | jq -r '.vms[].vm_name'); do
+    has_integration "fl-$v" || [ "$v" = "$FLEET_HUB" ] || continue
+    local st cpu lanes
+    st=$(echo "$vms" | jq -r --arg n "$v" '.vms[]|select(.vm_name==$n)|.status')
+    cpu=$(echo "$vms" | jq -r --arg n "$v" '.vms[]|select(.vm_name==$n)|.allocated_cpus')
+    if [ "$v" = "$FLEET_HUB" ]; then lanes=$(curl -s --max-time 10 "http://localhost:$FLEET_INBOX_PORT/health" | jq -r '"\(.lanes|join(","))  subagents=\(.subagents//0) pending=\(.pending)"' 2>/dev/null)
+    else lanes=$(curl -s --max-time 10 -H "X-Exedev-Authorization: Bearer $(vm_token "$v" 300 '{"fleet_vm":"'$FLEET_HUB'"}')" "https://$v.exe.xyz:$FLEET_INBOX_PORT/health" | jq -r '"\(.lanes|join(","))  subagents=\(.subagents//0) pending=\(.pending)"' 2>/dev/null); fi
+    printf '%-22s %-9s %-5s %s\n' "$v" "$st" "$cpu" "${lanes:-(inbox down)}"
+  done
+}
+
+# inbox_get <vm> <path?query>  (hub: localhost; others: signed VM token)
+inbox_get() {
+  if [ "$1" = "$FLEET_HUB" ]; then curl -s --max-time 30 "http://localhost:$FLEET_INBOX_PORT$2"
+  else curl -s --max-time 30 -H "X-Exedev-Authorization: Bearer $(vm_token "$1" 300 '{"fleet_vm":"'$FLEET_HUB'"}')" "https://$1.exe.xyz:$FLEET_INBOX_PORT$2"; fi
+}
+
+cmd_cost() {
+  local hours=24; [ "${1:-}" = --hours ] && hours=$2
+  echo "== exe.dev credits (managed models: exe-dev-*), this month"
+  local m; m=$(api "billing credits usage --group=model --json")
+  echo "$m" | jq -r '"   spent $\(.total_cost_usd) of $\(.monthly_allowance_usd) allowance (+$\(.extra_spend_usd) extra)"'
+  echo "$m" | jq -r '.groups[]|"   \(.cost_usd|tostring|.[0:7])\t\(.requests) req\t\(.provider)/\(.key)"'
+  api "billing credits usage --group=box --json" | jq -r '"   by VM: " + ([.groups[]|"\(.key) $\(.cost_usd)"]|join(", "))'
+  echo "   (Shelley conversations on a VM also bill here, under that VM.)"
+  echo; echo "== pi lanes + sub-agents, last ${hours}h (cost = pi's own estimate; plan/subscription models show \$0)"
+  printf '   %-13s %-30s %-34s %6s %9s %9s %8s\n' VM LANE MODEL REQ IN OUT COST
+  for v in "$FLEET_HUB" $(fleet_vms); do
+    inbox_get "$v" "/usage?hours=$hours" | jq -r --arg v "$v" '.rows[]|[$v, .lane, ((.provider//"")+"/"+(.model//"")), .requests, (.input+.cacheRead+.cacheWrite), .output, (.cost*100|round/100)]|@tsv' 2>/dev/null \
+      | while IFS=$'\t' read -r a b c d e f g; do printf '   %-13s %-30.30s %-34.34s %6s %9s %9s %8s\n' "$a" "$b" "$c" "$d" "$e" "$f" "\$$g"; done
+  done
+}
+
+cmd_trace() {
+  local p=${1:?project|hub}; shift; local lane="" n=30 hours=2
+  while [ $# -gt 0 ]; do case $1 in -n) n=$2; shift 2;; --hours) hours=$2; shift 2;; *) lane=$1; shift;; esac; done
+  [ "$p" = hub ] && p=$FLEET_HUB
+  inbox_get "$p" "/trace?hours=$hours&n=$n&lane=$lane" | jq -r '.events[]|"\(.ts[11:19]) \(.who|.[0:28]) [\(.model//"?")] " + ([.parts[]|if .kind=="tool" then "\u2699 \(.tool): \(.text)" else "\u270e \(.text)" end]|join(" | "))' | cut -c1-260
+}
+
+cmd_status() {
+  local p=${1:?project}
+  echo "== inbox"; curl -s --max-time 10 -H "X-Exedev-Authorization: Bearer $(vm_token "$p" 300 '{"fleet_vm":"'$FLEET_HUB'"}')" "https://$p.exe.xyz:$FLEET_INBOX_PORT/health" | jq . || echo "(unreachable)"
+  echo "== host"; vmsh "$p" 'uptime; bash ~/fleet/remote/lanes.sh list; echo; echo "== beads"; cd ~/$(cat ~/.fleet/project) 2>/dev/null && timeout 15 bd status 2>/dev/null | head -20; echo; echo "== provision (tail)"; tail -5 ~/.fleet/provision.log' || true
+}
+
+cmd_send() {
+  local p=${1:?project}; shift
+  local lane=coord; [ $# -ge 2 ] && { lane=$1; shift; }
+  local text=${1:?text}; [ "$text" = - ] && text=$(cat)
+  FLEET_LANE=${FLEET_LANE:-${FLEET_OPERATOR:-operator}} FLEET_VM=$FLEET_HUB "$FLEET_DIR/bin/fleet-send" "$p" "$lane" "$text"
+}
+
+cmd_lanes() { local p=${1:?project}; shift; vmsh "$p" "bash ~/fleet/remote/lanes.sh $*"; }
+
+cmd_pool() {
+  local sub=${1:-list}; shift || true
+  case $sub in
+    list|show|new|resize|adopt) api "pool $sub $*"; echo;;
+    *) die "usage: fleet pool [list|show|new|resize|adopt]";;
+  esac
+}
+
+cmd_rm() {
+  local p=${1:?project}; [ "${2:-}" = --yes ] || die "this deletes $p.exe.xyz and its disk. Re-run: fleet rm $p --yes"
+  [ "$p" != "$FLEET_HUB" ] || die "refusing to delete the hub"
+  for i in "fl-$p" "gh-$p"; do has_integration "$i" && api "integrations remove $i" >/dev/null && echo "removed integration $i"; done
+  api "rm $p" && echo
+}
+
+c=${1:-help}; shift || true
+case $c in
+  new) cmd_new "$@";;
+  scaffold) cmd_scaffold "$@";;
+  sync) cmd_sync "$@";;
+  tooling) cmd_tooling "$@";;   # tooling-only sync + drift check (fleet-crng)
+  ls) cmd_ls;;
+  status) cmd_status "$@";;
+  send) cmd_send "$@";;
+  sh) p=${1:?project}; shift; vmsh "$p" "$*";;
+  cost) cmd_cost "$@";;
+  vms) fleet_vms;;
+  beads)
+    [ "${1:-}" = track ] || die "usage: fleet beads track <owner/repo> [name]"
+    repo=${2:?owner/repo}; name=${3:-${repo#*/}}
+    has_integration "gh-$name" || api "integrations add github --name gh-$name --repository $repo --act-as-user --attach vm:$FLEET_HUB" >/dev/null \
+      || die "github integration for $repo failed (is the exe.dev GitHub App installed on it?)"
+    sleep 2; bash "$FLEET_DIR/remote/beads-track.sh" "$repo" "$name";;
+  hold)
+    # fleet hold <vm|all> <off|no-new-work|full> [hours] [reason...]
+    # bare `fleet hold` shows the hub's record (fleet-tfh). The record in ~/.fleet/holds/<vm>.json is
+    # authoritative: the watchdog re-applies it if a VM loses its hold file (fleet-nd3).
+    if [ $# -lt 2 ]; then for f in "$HOME"/.fleet/holds/*.json; do [ -f "$f" ] && echo "$(basename "$f" .json): $(jq -c . "$f")"; done; exit 0; fi
+    t=${1:?vm|all}; m=${2:?off|no-new-work|full}; h=${3:-8}; shift 3 2>/dev/null || shift $#; reason="$*"
+    mkdir -p "$HOME/.fleet/holds"
+    targets=$t; [ "$t" = all ] && targets="$(fleet_vms)"
+    local op_by="${FLEET_OPERATOR:-operator}"
+    for v in $targets; do
+      curl -s --max-time 30 -X POST -H 'content-type: application/json' -H "X-Exedev-Authorization: Bearer $(vm_token "$v" 300 '{"fleet_vm":"'$FLEET_HUB'"}')" \
+        --data-binary "$(jq -nc --arg m "$m" --arg r "$reason" --arg b "$op_by" --argjson h "$h" '{mode:$m,hours:$h,reason:$r,by:$b}')" "https://$v.exe.xyz:$FLEET_INBOX_PORT/hold" | jq -c '{vm,hold}'
+      jq -nc --arg m "$m" --arg r "$reason" --arg b "$op_by" --arg u "$(date -u -d "+$h hours" +%FT%TZ)" '{mode:$m,reason:$r,until:$u,by:$b}' > "$HOME/.fleet/holds/$v.json"
+    done;;
+  auth-push) bash "$FLEET_DIR/remote/auth-broker.sh";;
+  env) exec "$FLEET_DIR/bin/fleet-env" "$@";;
+  trace) cmd_trace "$@";;
+  logs) vmsh "${1:?project}" 'tail -n 60 ~/.fleet/provision.log';;
+  attach) p=${1:?project}; l=${2:-coord}; if [ "$p" = "$FLEET_HUB" ] || [ "$p" = hub ]; then tail -n 40 -f "$HOME/.fleet/lanes/$l.events.log"; else ssh "$p.exe.xyz" -t "tail -n 40 -f ~/.fleet/lanes/$l.events.log"; fi;;
+  lanes) cmd_lanes "$@";;
+  api) api "$*"; echo;;
+  token) token;;
+  vm-token) vm_token "${1:?vm}" "${2:-600}" "${3:-{\}}";;
+  tokens) for p in $( [ "${1:-}" = --all ] || [ -z "${1:-}" ] && fleet_vms || echo "$1"); do push_hub_token "$p" && echo "$p: hub token refreshed"; done;;
+  pool) cmd_pool "$@";;
+  rm) cmd_rm "$@";;
+  *) sed -n 2,20p "$0" | sed 's/^# \{0,1\}//';;
+esac

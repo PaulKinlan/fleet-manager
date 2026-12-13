@@ -1,0 +1,575 @@
+[
+ {
+  "type": "rectangle",
+  "x": 20,
+  "y": 200,
+  "width": 540,
+  "height": 560,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#dbe4ff",
+  "fillStyle": "solid",
+  "opacity": 35,
+  "strokeColor": "#868e96"
+ },
+ {
+  "type": "text",
+  "x": 36,
+  "y": 726,
+  "text": "fleet-manager.exe.xyz  (hub)",
+  "fontSize": 20
+ },
+ {
+  "type": "rectangle",
+  "x": 620,
+  "y": 200,
+  "width": 660,
+  "height": 560,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#e5dbff",
+  "fillStyle": "solid",
+  "opacity": 35,
+  "strokeColor": "#868e96"
+ },
+ {
+  "type": "text",
+  "x": 636,
+  "y": 726,
+  "text": "<project>.exe.xyz  (one VM per repo, \u00d7N)",
+  "fontSize": 20
+ },
+ {
+  "type": "ellipse",
+  "id": "operator",
+  "x": 210,
+  "y": 10,
+  "width": 150,
+  "height": 64,
+  "backgroundColor": "#fff3bf",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Operator",
+   "fontSize": 20
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "tg",
+  "x": 40,
+  "y": 105,
+  "width": 240,
+  "height": 64,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#ffd8a8",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Telegram (pi-chaos-relay)",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "hubcoord",
+  "x": 40,
+  "y": 250,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#d0bfff",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Hub coordinator\npi \u00b7 deepseek-flash\nacks, routes, journals",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "dash",
+  "x": 300,
+  "y": 250,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#a5d8ff",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Dashboard :8000\nhealth \u00b7 usage \u00b7 trace\nbeads master tracker",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "cli",
+  "x": 40,
+  "y": 370,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#fff3bf",
+  "fillStyle": "solid",
+  "label": {
+   "text": "fleet CLI\nnew \u00b7 sync \u00b7 send \u00b7 ls\n(exe.dev API)",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "wd",
+  "x": 300,
+  "y": 370,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#ffc9c9",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Watchdog \u00b7 every 5 min\nno LLM: fixes stalls,\nemails what needs attention",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "broker",
+  "x": 40,
+  "y": 490,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#fff3bf",
+  "fillStyle": "solid",
+  "label": {
+   "text": "auth-broker\nshares subscriptions:\nClaude \u00b7 ChatGPT \u00b7 Gemini",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "jr",
+  "x": 300,
+  "y": 490,
+  "width": 240,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#c3fae8",
+  "fillStyle": "solid",
+  "label": {
+   "text": "~/journal (writer)\n+ beads mirrors for\nrepos without a VM",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "ih",
+  "x": 40,
+  "y": 610,
+  "width": 500,
+  "height": 64,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#b2f2bb",
+  "fillStyle": "solid",
+  "label": {
+   "text": "fleet-inbox :7777 \u2192 pi-intercom \u2192 hub lane",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "coord",
+  "x": 640,
+  "y": 250,
+  "width": 200,
+  "height": 110,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#d0bfff",
+  "fillStyle": "solid",
+  "label": {
+   "text": "coord lane\ndelegates fast,\nkeeps work moving",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "impl",
+  "x": 860,
+  "y": 250,
+  "width": 200,
+  "height": 110,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#d0bfff",
+  "fillStyle": "solid",
+  "label": {
+   "text": "implementers\n+ sub-agents in\nfleet/* worktrees",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "merger",
+  "x": 1080,
+  "y": 250,
+  "width": 180,
+  "height": 110,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#d0bfff",
+  "fillStyle": "solid",
+  "label": {
+   "text": "merger lane\nmerge queue \u2192\nmain, no force",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "repo",
+  "x": 640,
+  "y": 380,
+  "width": 300,
+  "height": 90,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#c3fae8",
+  "fillStyle": "solid",
+  "label": {
+   "text": "~/repo (mirrors origin)\nworktrees \u00b7 beads (bd)",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "ro",
+  "x": 960,
+  "y": 380,
+  "width": 300,
+  "height": 90,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#c3fae8",
+  "fillStyle": "solid",
+  "label": {
+   "text": "~/journal (read-only)\nsoftware factory",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "guards",
+  "x": 640,
+  "y": 490,
+  "width": 620,
+  "height": 100,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#ffc9c9",
+  "fillStyle": "solid",
+  "label": {
+   "text": "Guards: reaper (kills runaways) \u00b7 autopilot\nfleet-heavy queue \u00b7 nightly factory audit\nfresh session at 50% context \u00b7 compaction at 90%",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "ip",
+  "x": 640,
+  "y": 610,
+  "width": 620,
+  "height": 64,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#b2f2bb",
+  "fillStyle": "solid",
+  "label": {
+   "text": "fleet-inbox :7777 \u2192 pi-intercom \u2192 lanes",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "exe",
+  "x": 20,
+  "y": 800,
+  "width": 540,
+  "height": 120,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#ffd8a8",
+  "fillStyle": "solid",
+  "label": {
+   "text": "exe.dev platform\nHTTPS API to create and manage VMs\nLLM integrations hold your DeepSeek / Z.ai /\nKimi / Qwen keys (never on a VM)",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "gh",
+  "x": 620,
+  "y": 800,
+  "width": 320,
+  "height": 120,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#e9ecef",
+  "fillStyle": "solid",
+  "label": {
+   "text": "GitHub\nrepos \u00b7 fleet/* branches\nmain \u00b7 beads \u00b7 journal",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "rectangle",
+  "id": "tmux",
+  "x": 970,
+  "y": 800,
+  "width": 310,
+  "height": 120,
+  "roundness": {
+   "type": 3
+  },
+  "backgroundColor": "#e9ecef",
+  "fillStyle": "solid",
+  "label": {
+   "text": "External actors\n(GitHub UI, other agents)\nshare repos, journal, beads",
+   "fontSize": 16
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 228,
+  "y": 66,
+  "width": -58,
+  "height": 39,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    -58,
+    39
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#1e1e1e",
+  "strokeWidth": 2
+ },
+ {
+  "type": "arrow",
+  "x": 160,
+  "y": 169,
+  "width": 0,
+  "height": 81,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    81
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#1e1e1e",
+  "strokeWidth": 2,
+  "label": {
+   "text": "messages",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 335,
+  "y": 70,
+  "width": 85,
+  "height": 180,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    85,
+    180
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#4a9eed",
+  "strokeWidth": 2,
+  "label": {
+   "text": "browser",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 540,
+  "y": 642,
+  "width": 100,
+  "height": 0,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    100,
+    0
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#22c55e",
+  "strokeWidth": 2,
+  "startArrowhead": "arrow",
+  "label": {
+   "text": "fleet-send\n(signed tokens)",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 540,
+  "y": 420,
+  "width": 100,
+  "height": -115,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    100,
+    -115
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#ef4444",
+  "strokeWidth": 2,
+  "label": {
+   "text": "/status \u00b7 fixes",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 90,
+  "y": 760,
+  "width": 0,
+  "height": 40,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    40
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#f59e0b",
+  "strokeWidth": 2,
+  "label": {
+   "text": "fleet new / sync",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 640,
+  "y": 745,
+  "width": -80,
+  "height": 70,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    -80,
+    70
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#f59e0b",
+  "strokeWidth": 2,
+  "label": {
+   "text": "models",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 800,
+  "y": 760,
+  "width": 0,
+  "height": 40,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    0,
+    40
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#1e1e1e",
+  "strokeWidth": 2,
+  "startArrowhead": "arrow",
+  "label": {
+   "text": "branches \u00b7 beads",
+   "fontSize": 14
+  }
+ },
+ {
+  "type": "arrow",
+  "x": 970,
+  "y": 860,
+  "width": -30,
+  "height": 0,
+  "points": [
+   [
+    0,
+    0
+   ],
+   [
+    -30,
+    0
+   ]
+  ],
+  "endArrowhead": "arrow",
+  "strokeColor": "#1e1e1e",
+  "strokeWidth": 2,
+  "strokeStyle": "dashed"
+ }
+]

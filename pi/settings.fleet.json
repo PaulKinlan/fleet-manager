@@ -1,0 +1,87 @@
+{
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-flash",
+  "subagents": {
+    "defaultModel": "deepseek/deepseek-flash",
+    "agentOverrides": {
+      "scout": {
+        "model": "deepseek/deepseek-flash"
+      },
+      "worker": {
+        "model": "deepseek/deepseek-flash"
+      },
+      "oracle": {
+        "model": "muse-msp/muse-wonder-full-1.0"
+      },
+      "reviewer": {
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash",
+          "watchdog_diff",
+          "contact_supervisor"
+        ]
+      }
+    },
+    "agentOverridesByProvider": {
+      "deepseek": {
+        "reviewer": {
+          "model": "muse-msp/muse-wonder-full-1.0"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      },
+      "qwen-token-plan-individual": {
+        "reviewer": {
+          "model": "deepseek/deepseek-flash"
+        },
+        "evidence-auditor": {
+          "model": "zai/glm-5.3-flash"
+        }
+      },
+      "zai": {
+        "reviewer": {
+          "model": "deepseek/deepseek-flash"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      },
+      "openai-codex": {
+        "reviewer": {
+          "model": "pi-claude-code-provider/sonnet"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      },
+      "pi-claude-code-provider": {
+        "reviewer": {
+          "model": "openai-codex/gpt-6-sol"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      },
+      "kimi": {
+        "reviewer": {
+          "model": "deepseek/deepseek-flash"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      },
+      "muse-msp": {
+        "reviewer": {
+          "model": "openai-codex/gpt-6-sol"
+        },
+        "evidence-auditor": {
+          "model": "qwen-token-plan-individual/qwen4-max"
+        }
+      }
+    }
+  }
+}

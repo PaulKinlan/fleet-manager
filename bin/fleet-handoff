@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# fleet-handoff — deterministic handoff helper for implementer lanes (roles/implementer.md).
+#
+# Usage:
+#   fleet-handoff <bead>
+#
+# Verifies a clean worktree, pushes branch to origin, checks that the fast gate
+# passed for HEAD, validates the LAND-SUMMARY comment block on the bead, pushes
+# Dolt changes, and spawns an independent cross-family reviewer lane.
+#
+# Does NOT add merge-queue (a reviewer must clear it first; fleet-60zh).
+set -euo pipefail
+
+usage="usage: fleet-handoff <bead>"
+[ $# -ge 1 ] || { echo "$usage" >&2; exit 2; }
+bead="$1"
+
+FLEET_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+LANES_SH="${FLEET_LANES_SH:-$FLEET_DIR/remote/lanes.sh}"
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "fleet-handoff: not inside a git repository" >&2
+  exit 1
+}
+
+# 1. Clean worktree check
+dirty=$(git -C "$repo" status --porcelain 2>/dev/null || true)
+if [ -n "$dirty" ]; then
+  echo "fleet-handoff: uncommitted changes in worktree - commit or stash first:" >&2
+  echo "$dirty" >&2
+  exit 1
+fi
+
+# 2. Branch and git push
+branch=$(git -C "$repo" branch --show-current 2>/dev/null || true)
+if [ -z "$branch" ]; then
+  echo "fleet-handoff: detached HEAD or unable to determine current branch" >&2
+  exit 1
+fi
+
+if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+  echo "fleet-handoff: pushing $branch to origin..."
+  push_ok=0
+  for attempt in 1 2 3; do
+    if git -C "$repo" push -u origin "$branch"; then
+      push_ok=1
+      break
+    fi
+    echo "fleet-handoff: git push failed (attempt $attempt/3); retrying in 3s..." >&2
+    sleep 3
+  done
+  [ "$push_ok" = "1" ] || { echo "fleet-handoff: fatal: git push failed after 3 attempts" >&2; exit 1; }
+
+  # Verify remote ref matches local HEAD
+  local_head=$(git -C "$repo" rev-parse HEAD)
+  remote_ref=$(git -C "$repo" ls-remote --heads origin "$branch" 2>/dev/null | awk "{print \$1}")
+  if [ "$remote_ref" != "$local_head" ]; then
+    echo "fleet-handoff: fatal: remote verification failed: origin/$branch ($remote_ref) != local HEAD ($local_head)" >&2
+    exit 1
+  fi
+  echo "fleet-handoff: verified origin/$branch == $local_head"
+else
+  echo "fleet-handoff: note: no origin remote configured; skipping push" >&2
+fi
+
+# 3. Check fast gate passed for HEAD
+if [ "${FLEET_HANDOFF_SKIP_GATE:-0}" != "1" ]; then
+  status_json=""
+  if command -v fleet-check >/dev/null 2>&1; then
+    status_json=$(fleet-check --status --fast HEAD 2>/dev/null || true)
+  elif [ -x "$FLEET_DIR/bin/fleet-check" ]; then
+    status_json=$("$FLEET_DIR/bin/fleet-check" --status --fast HEAD 2>/dev/null || true)
+  fi
+
+  st=""
+  if [ -n "$status_json" ]; then
+    st=$(jq -r '.state // empty' <<<"$status_json" 2>/dev/null || true)
+  fi
+
+  # Fallback to full gate if fast gate is not PASS (e.g. fast gate selector was edited, or full gate ran directly)
+  if [ "$st" != "PASS" ]; then
+    full_status_json=""
+    if command -v fleet-check >/dev/null 2>&1; then
+      full_status_json=$(fleet-check --status HEAD 2>/dev/null || true)
+    elif [ -x "$FLEET_DIR/bin/fleet-check" ]; then
+      full_status_json=$("$FLEET_DIR/bin/fleet-check" --status HEAD 2>/dev/null || true)
+    fi
+    if [ -n "$full_status_json" ]; then
+      full_st=$(jq -r '.state // empty' <<<"$full_status_json" 2>/dev/null || true)
+      if [ "$full_st" = "PASS" ]; then
+        st="PASS"
+      fi
+    fi
+  fi
+
+  if [ "$st" != "PASS" ]; then
+    echo "fleet-handoff: gate for HEAD is not PASS (current state: ${st:-NONE})" >&2
+    echo "Run 'fleet-check --fast' (or 'fleet-check' for full suite) and verify it passes before handoff." >&2
+    exit 1
+  fi
+fi
+
+# 4. Validate LAND-SUMMARY block on bead
+comments_json=$( ( cd "$repo" && bd comments "$bead" --json 2>/dev/null ) || true )
+has_block=""
+if [ -n "$comments_json" ] && [ "$comments_json" != "[]" ]; then
+  has_block=$(jq -r 'to_entries[]
+    | select((.value.text // "") | test("(?m)^[ \t]*LAND-SUMMARY[ \t]*$"))
+    | select((.value.text // "") | test("(?m)^[ \t]*WHAT:"))
+    | select((.value.text // "") | test("(?m)^[ \t]*WHY:"))
+    | select((.value.text // "") | test("(?m)^[ \t]*EFFECT:"))
+    | .key' <<<"$comments_json" 2>/dev/null | tail -1 || true)
+fi
+
+if [ -z "$has_block" ]; then
+  # Fallback for plain text bd comments output
+  plain_comments=$( ( cd "$repo" && bd comments "$bead" 2>/dev/null ) || true )
+  if grep -qE '^[[:space:]]*LAND-SUMMARY[[:space:]]*$' <<<"$plain_comments" && \
+     grep -qE '^[[:space:]]*WHAT:' <<<"$plain_comments" && \
+     grep -qE '^[[:space:]]*WHY:' <<<"$plain_comments" && \
+     grep -qE '^[[:space:]]*EFFECT:' <<<"$plain_comments"; then
+    has_block=1
+  fi
+fi
+
+if [ -z "$has_block" ]; then
+  echo "fleet-handoff: bead $bead has no valid LAND-SUMMARY block in comments" >&2
+  echo "Add a comment with:" >&2
+  echo "  LAND-SUMMARY" >&2
+  echo "  WHAT: <what changed>" >&2
+  echo "  WHY: <the problem this fixes>" >&2
+  echo "  EFFECT: <user or operator impact>" >&2
+  exit 1
+fi
+
+# 5. Push Dolt changes
+( cd "$repo" && bd dolt push 2>/dev/null ) || true
+
+# 6. Spawn independent cross-family reviewer lane
+b_clean=$(echo "$bead" | tr '[:upper:]' '[:lower:]' | tr -dc 'a-z0-9')
+if [ ${#b_clean} -gt 25 ]; then
+  b_clean="${b_clean:0:25}"
+fi
+rev_name="rev-$b_clean"
+
+# Reviewer model: empty means lanes.sh picks from the role rotation (the normal path). Set
+# FLEET_REVIEWER_MODEL to pin one explicitly, which is the escape hatch when a VM's registry cannot
+# resolve the rotation's default family and the cross-family failover guard refuses (fleet-02kwn).
+rev_model="${FLEET_REVIEWER_MODEL:-}"
+[ -n "$rev_model" ] && echo "fleet-handoff: pinning reviewer model to $rev_model (FLEET_REVIEWER_MODEL)"
+
+echo "fleet-handoff: spawning reviewer lane '$rev_name' for bead '$bead'..."
+spawn_rc=0
+if [ -x "$LANES_SH" ]; then
+  bash "$LANES_SH" spawn "$rev_name" "$rev_model" "$bead" reviewer || spawn_rc=$?
+elif command -v lanes.sh >/dev/null 2>&1; then
+  lanes.sh spawn "$rev_name" "$rev_model" "$bead" reviewer || spawn_rc=$?
+else
+  echo "fleet-handoff: error: lanes.sh not found/executable at $LANES_SH; cannot spawn reviewer" >&2
+  exit 1
+fi
+
+if [ "$spawn_rc" -ne 0 ]; then
+  echo "fleet-handoff: error: failed to spawn reviewer lane '$rev_name' for bead '$bead' (exit $spawn_rc)" >&2
+  exit "$spawn_rc"
+fi
+
+echo "fleet-handoff: handoff complete for $bead (reviewer: $rev_name)"
+exit 0

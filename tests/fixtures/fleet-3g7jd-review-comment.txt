@@ -1,0 +1,6 @@
+VERDICT: PASS
+Delta: fleet-3g7jd 9bb5a7c..ff54df3 (4 files, +551/-83)   branch fleet/imp-3g7jd
+Gate: fleet-check PASS for ff54df3 (cached fast, run by imp-falsepass 2026-10-14T19:24:45Z)
+Reproduced: Verified audio-feed sequence (PASS-with-notes followed by REVIEW HOLD / EARLIER PASS WITHDRAWN and DISPOSITION) in hermetic reproducer: on origin/main@9bb5a7c the withdrawal was invisible (cleared=true, exit 0), whereas on ff54df3 it resolved to state=WITHDRAWN, cleared=false, removed merge-queue/cleared labels, added review-hold, and exited 1. Also verified prior finding fleet-1kexi: same-reviewer retraction pinned to older branch commit resolves to AMBIGUOUS/cleared=false/exit 1 without mutating queue labels, refusing both standard and --gate/--allow-stale paths.
+Notes: bin/fleet-verdict-words.sh defines shared retraction vocabulary and unquoted prose detection; bin/fleet-land-message classifies comment verdict and retraction facets once and evaluates target resolution. Both prior findings fleet-8vjds (markdown bypass) and fleet-1kexi (mismatched older pin) are verified closed. Fast gate 75s (coverage KNOWN, 4/4 suites) exceeds 60s repo median; coord already owns structural speed follow-up. Cross-family: reviewer antigravity/gemini-3.8-flash vs implementer openai-codex/gpt-6-sol.
+Findings: none

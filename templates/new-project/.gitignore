@@ -1,0 +1,9 @@
+# Nothing here is generated yet. TODO(founder): add this stack's build output and caches, and say WHY each
+# entry is ignored - an unexplained ignore line is how a tracked artefact disappears from a review.
+#
+# The beads/Dolt files are ignored by the fleet's own convention (.beads/.gitignore):
+#   .dolt/
+#   .beads-credential-key
+# Keep credentials out of git unconditionally; the secret-scan station will file it as a finding if you do
+# not, and a credential that reached a commit is compromised even after it is deleted.
+*.log

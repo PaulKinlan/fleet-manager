@@ -1,0 +1,7 @@
+[Unit]
+Description=fleet hub upkeep (journal pull, token refresh)
+
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=/bin/bash @HOME@/fleet/remote/hub-tick.sh

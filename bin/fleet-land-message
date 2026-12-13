@@ -1,0 +1,1622 @@
+#!/usr/bin/env bash
+# fleet-land-message — build a READABLE landing message for the merger (Paul, 2026-10-09: "some of the commits
+# are impossible for a human to read and I would like the messages to be a lot clearer about what is changed
+# and what is being fixed").
+#
+#   fleet-land-message <bead> <branch> [bead2 ...]            message for the merge of <branch>
+#   fleet-land-message --gate <sha> <bead> <branch> [...]     ...with the batch gate result filled in
+#   fleet-land-message --print-json <bead> <branch> [...]     the same fields as JSON (for tests/tools)
+#   fleet-land-message --from-comment <n> <bead> <branch> [...] when a bead has several LAND-SUMMARY blocks and
+#                                                             the last one is not the one to use (n is the
+#                                                             index from `bd comments <bead> --json`)
+#
+# It PRINTS; it never commits, merges, amends or pushes. The merger uses it in place of the one-line subject:
+#
+#   git merge --no-ff -m "$(fleet-land-message <bead> fleet/<x>)" origin/fleet/<x>
+#   ... gate the batch ...
+#   git commit --amend -F <(fleet-land-message --gate <merged-sha> <bead> fleet/<x>)   # add the gate record
+#   git push origin HEAD:<default>
+#
+# WHERE THE WORDS COME FROM (the merger cannot invent them from a diff, which is why the standard is in
+# roles/common.md and roles/implementer.md): the author writes a LAND-SUMMARY block in the hand-off comment on
+# the bead -
+#   LAND-SUMMARY
+#   WHAT: <2-5 lines: what changed>
+#   WHY: <the problem it solves>
+#   EFFECT: <what a user/operator notices, or "none: internal">
+# - and this helper extracts it. It matches the BLOCK: a comment with a line that IS `LAND-SUMMARY` followed by
+# WHAT:/WHY:/EFFECT: lines. Prose that merely mentions the phrase is not a block, and the block used is named in
+# the message (with any other block listed as rejected), so an imprecise restatement is visible, not silent.
+# Missing summary is not a hard error: it falls back to the bead title and description AND says so, so the gap is
+# visible on main instead of being papered over.
+#
+# Everything else is read from the record rather than written by a model:
+#   * bead id + title                    bd show
+#   * what changed (files/commits)       git merge-base <default>..<branch>
+#   * gate result (state, sha, run time) fleet-check --status (cached verdict for that tree; never re-run here)
+#   * beads spun out of the review       bd dep list <bead> --direction=up
+#   * Release-note: trailers             the branch's own commit bodies (kept, never invented)
+set -uo pipefail
+export PATH="$HOME/fleet/bin:$HOME/.local/bin:$PATH"
+
+GATE_SHA=""; JSON=0; BEADS=(); ARGS=(); FROM_COMMENT=""; ALLOW_STALE=0; REPO_DIR=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --gate) GATE_SHA=${2:?--gate needs a sha}; shift 2 ;;
+    --from-comment) FROM_COMMENT=${2:?--from-comment needs a comment index}; shift 2 ;;
+    --from-comment=*) FROM_COMMENT=${1#--from-comment=}; shift ;;
+    --gate=*) GATE_SHA=${1#--gate=}; shift ;;
+    --allow-stale) ALLOW_STALE=1; shift ;;
+    --print-json|--json) JSON=1; shift ;;
+    --repo) REPO_DIR=${2:?--repo needs a directory}; shift 2 ;;
+    --repo=*) REPO_DIR=${1#--repo=}; shift ;;
+    --worktree) REPO_DIR=${2:?--worktree needs a directory}; shift 2 ;;
+    --worktree=*) REPO_DIR=${1#--worktree=}; shift ;;
+    -h|--help) sed -n 2,40p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --*) echo "fleet-land-message: unknown flag $1" >&2; exit 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+[ ${#ARGS[@]} -ge 2 ] || { sed -n 2,20p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+BEAD=${ARGS[0]}; BRANCH=${ARGS[1]}; EXTRA=("${ARGS[@]:2}")
+D=$(cat "$HOME/.fleet/default-branch" 2>/dev/null || echo main)
+if [ -n "$REPO_DIR" ]; then
+  repo=$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null || echo "")
+else
+  repo=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+fi
+[ -n "$repo" ] && [ -d "$repo" ] || { echo "fleet-land-message: not in a git worktree" >&2; exit 2; }
+
+# fleet-c7rv: THE RUNNER-IDENTITY CHECK USED TO BE HERE AND WAS REMOVED. It required the PROCESS
+# EXECUTING THIS TOOL to have a git identity matching expected_lane="${BRANCH#fleet/}". That is
+# unsatisfiable in this fleet, and it refused EVERY merger landing:
+#   - the merger's identity is the VM's project identity, not the branch's lane;
+#   - measured on this VM: user.name is "Fleet (fleet-manager)" and user.email is
+#     fleet@exe.dev, on the branch AND on main, and the branch lane ("imp-i8vc") appears
+#     NOWHERE in it. Per-lane git attribution does not exist here, so no commit author can satisfy a
+#     lane-derived expectation - the check asserted something the convention cannot express;
+#   - and the merger is precisely the caller that is NOT the author: landing is the act that must not
+#     require the merger to impersonate the branch's lane. The check wanted to catch an inherited
+#     canonical identity; what it caught was the merger doing its job. It stopped every landing
+#     fleet-wide and failed all 257 tests in tests/fleet-land-message.test.sh.
+# THE CHECK ITSELF WAS RIGHT; ITS PLACEMENT WAS WRONG. It belongs where the identity is SET, which is
+# remote/provision.sh, and it now runs there against the values provision actually wrote (fleet-tr5a).
+# Nothing is lost by removing it here: the commit author is immutable evidence by the time a branch
+# reaches landing, so a refusal at this point could not have fixed anything anyway.
+
+git() { command git -C "$repo" "$@"; }
+bdf() { ( cd "$repo" && timeout "${FLEET_LAND_READ_BOUND:-120}" bd "$@" 2>/dev/null ); }
+
+# fleet-3dph: THE COMMENTS READ MUST BE ABLE TO FAIL LOUDLY, because the sentence built from a failed read names
+# the AUTHOR. bdf() discards stderr and bounds bd at 60s, and that bound is not safe on a loaded hub - measured
+# 27.2s for a single `bd comments <bead> --json` (0.8s user time: Dolt contention, not work), with this helper
+# taking 84.5s and 14.0s on consecutive runs. When the read times out, COMMENTS is empty, no block matches, and
+# the message asserts "NO LAND-SUMMARY BLOCK on this bead" - a claim about a person the tool cannot support,
+# because it never read the bead. READ_FAILED keeps the difference: 0 = we read it and there is no block;
+# non-zero = WE COULD NOT READ IT, which is a different sentence and blames nobody. (A block whose token line
+# carries a suffix is NOT a read failure; that one is reported through the near-miss list instead.)
+# Normalize single-line reviews where sections are separated by periods or semicolons
+flm_normalize_comment() {
+  sed -E 's/([.!?])[[:space:]]+(Reviewer|Delta|Gate|Notes|Findings|Reproduced|Asks|Finding|Component):/\1\n\2:/g' <<<"$1"
+}
+
+READ_FAILED=0
+read_comments() {
+  local err out rc
+  err=$(mktemp 2>/dev/null) || err=/tmp/flm-err.$
+  out=$( cd "$repo" && timeout "${FLEET_LAND_READ_BOUND:-120}" bd comments "$BEAD" --json 2>"$err" )
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # Transient Dolt lock contention retry once
+    sleep 2
+    out=$( cd "$repo" && timeout "${FLEET_LAND_READ_BOUND:-120}" bd comments "$BEAD" --json 2>"$err" )
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    READ_FAILED=$rc; COMMENTS='[]'
+  else
+    READ_FAILED=0; COMMENTS="$out"; [ -n "$COMMENTS" ] || COMMENTS='[]'
+  fi
+  rm -f "$err"
+}
+bead_json() { bdf show "$1" --json; }
+jqf() { jq -r "$1" 2>/dev/null || true; }
+
+# ---------- the verdict vocabulary (fleet-fudl) ----------
+# ONE home for the words that count as a review verdict, shared with remote/review-cadence.sh. Do not inline a
+# word list here: a second copy is what made HOLDS and APPROVE read as "no review" in one tool and as a review
+# in another. Add words in bin/fleet-verdict-words.sh.
+FLEET_VERDICT_LIB=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fleet-verdict-words.sh
+if [ -r "$FLEET_VERDICT_LIB" ]; then . "$FLEET_VERDICT_LIB"
+else echo "fleet-land-message: cannot read the shared verdict vocabulary at $FLEET_VERDICT_LIB - refusing to guess what a verdict is" >&2; exit 3; fi
+
+# ---------- the bead ----------
+bj=$(bead_json "$BEAD"); [ -n "$bj" ] || { echo "fleet-land-message: no bead $BEAD in this repo" >&2; exit 2; }
+title=$(jq -r '.[0].title // ""' <<<"$bj" 2>/dev/null | tr '[\000-\037\177]' ' ' | tr -s ' ' | head -c 180)
+# ---------- the author's LAND-SUMMARY ----------
+# Match the BLOCK, not the word. The word appears in ordinary prose (a coord's review-dispatch comment says
+# "verify the LAND-SUMMARY's factual claims"), and a substring match on it made the helper print "no
+# LAND-SUMMARY" for exactly the normal path where a review had been routed (fleet-e8op). A block is a comment
+# whose text contains a LINE that IS `LAND-SUMMARY` and at least one WHAT:/WHY:/EFFECT: line.
+#
+# WHICH BLOCK WINS when there is more than one (an author's hand-off and a coord restating it, or the author
+# revising it after review): the LAST one, and the message NAMES the comment it came from. A later block is the
+# author's or the coordinator's most recent statement of what is landing, and the visible provenance is what
+# makes it checkable - the merger reads it, and a wrong restatement is then a named comment to correct rather
+# than an anonymous paragraph. Every other candidate is listed as rejected, so a second (or stale) block is
+# visible rather than silently dropped. `--from-comment <n>` overrides the choice outright.
+read_comments
+CAND=$(jq -r 'to_entries[]
+  | select((.value.text // "") | test("(?m)^[ \t]*LAND-SUMMARY[ \t]*$"))
+  | select((.value.text // "") | test("(?m)^[ \t]*(WHAT|WHY|EFFECT):"))
+  | "\(.key)\t\(.value.author // "?")\t\(.value.created_at // "?")"' <<<"$COMMENTS" 2>/dev/null)
+MENTION=$(jq -r 'to_entries[]
+  | select((.value.text // "") | test("LAND-SUMMARY"))
+  | "\(.key)\t\(.value.author // "?")\t\(.value.created_at // "?")"' <<<"$COMMENTS" 2>/dev/null)
+
+pick=""
+if [ -n "${FROM_COMMENT:-}" ]; then
+  pick=$(awk -F'\t' -v n="$FROM_COMMENT" '$1==n{print; exit}' <<<"$CAND")
+  [ -n "$pick" ] || { echo "fleet-land-message: --from-comment $FROM_COMMENT is not a LAND-SUMMARY block on $BEAD (blocks: $(tr '\t' ' ' <<<"$CAND" | tr '\n' ';'))" >&2; exit 2; }
+elif [ -n "$CAND" ]; then
+  pick=$(tail -n1 <<<"$CAND")      # the last block
+fi
+
+# Mentions that are NOT the chosen block: the raw material for "why is there no summary?" and for telling a
+# reader that a comment they may have taken for a block was not one.
+MENTION_NOBLOCK="$MENTION"
+[ -n "$pick" ] && MENTION_NOBLOCK=$(awk -F'\t' -v n="$(cut -f1 <<<"$pick")" '$1!=n' <<<"$MENTION")
+
+rejected=""
+if [ -n "$CAND" ]; then
+  rejected=$((grep -v -F -x "$pick" <<<"$CAND" || true) | awk -F'\t' '{printf "#%s by %s at %s; ", $1, $2, $3}')
+fi
+hand=""; src_idx=""; src_who=""; src_at=""
+if [ -n "$pick" ]; then
+  src_idx=$(cut -f1 <<<"$pick"); src_who=$(cut -f2 <<<"$pick"); src_at=$(cut -f3 <<<"$pick")
+  hand=$(jq -r --argjson i "$src_idx" '.[$i].text // ""' <<<"$COMMENTS" 2>/dev/null)
+  # Read WHAT/WHY/EFFECT from the BLOCK onwards: everything before the marker line is prose, and a later
+  # sentence in the same comment must not be able to supply a field (same class of defect as the word match).
+  hand=$(awk '/^[ \t]*LAND-SUMMARY[ \t]*$/{f=1; next} f' <<<"$hand")
+fi
+what=$(sed -n 's/^[[:space:]]*WHAT:[[:space:]]*//p' <<<"$hand" | sed -n 1,5p)
+# Whether the author's block carries a WHAT: line AT ALL. The old test collected every WHAT: line and compared
+# the result to a single 'y', so a documented multi-line WHAT printed 'y,y', failed the comparison, and the
+# message both used the author's block and called it second-best (fleet-fudl; seen live on web-uplift-yh6o and
+# web-uplift-ql8a). The question is "is there a WHAT: line", not "is there exactly one".
+hand_has_what=0
+if grep -q '^[[:space:]]*WHAT:' <<<"$hand"; then hand_has_what=1; fi
+why=$(sed -n 's/^[[:space:]]*WHY:[[:space:]]*//p' <<<"$hand" | sed -n 1,3p)
+eff=$(sed -n 's/^[[:space:]]*EFFECT:[[:space:]]*//p' <<<"$hand" | sed -n 1,2p)
+[ -n "$what" ] || what=$(jq -r '.[0].description // ""' <<<"$bj" 2>/dev/null | sed -n 1,3p | tr '\n' ' ' | cut -c1-400)
+[ -n "$why" ]  || why="$title"
+# fleet-3dph: this used to say "not stated on the bead (no LAND-SUMMARY EFFECT line)" - it named a specific
+# absent line, and that was MEASURED FALSE for a block whose token line carried a suffix: the EFFECT line was
+# there and simply unmatched. The tool may report that it found no block; it may not report which line the
+# author omitted. A failed read is called a failed read.
+# Decided UNCONDITIONALLY: the disclosure line below is printed on its own condition (a WHAT from the title, or
+# no WHAT line in a block), and a lead decided only inside the EFFECT fallback would print empty in the gap
+# between them - which is the cosmetic version of the same class of defect, a sentence assembled from a field that
+# was never set for this path.
+# fleet-fpkci: THREE FACTS, THREE SENTENCES - the read failed; a block MATCHED but is missing a line; there is no
+# block at all. My own fix collapsed the second and third into "NO LAND-SUMMARY BLOCK on this bead", which was false
+# for a block that had just been found and used, and which contradicted the WHAT/WHY printed above it in the same
+# message. A disclosure sentence is only as good as its precondition.
+if [ "$READ_FAILED" != 0 ]; then
+  LD_LEAD="COULD NOT READ THIS BEAD'S COMMENTS (bd exited $READ_FAILED): the fields above come from the bead title/description, and a LAND-SUMMARY may well exist. THIS IS NOT EVIDENCE THAT THE AUTHOR OMITTED ONE - re-run once the hub is quieter (the read is bounded at ${FLEET_LAND_READ_BOUND:-120}s)."
+elif [ -n "${src_idx:-}" ]; then
+  LD_LEAD="A LAND-SUMMARY BLOCK WAS FOUND (comment #$src_idx) BUT IT IS MISSING A LINE, so WHAT/WHY/EFFECT above come from the bead title/description, which is second-best. Ask the author to complete the block - the merger cannot invent it from a diff."
+else
+  LD_LEAD="NO LAND-SUMMARY BLOCK on this bead: WHAT/WHY/EFFECT above come from the bead title/description, which is second-best. Ask the author for it at hand-off - the merger cannot invent it from a diff."
+fi
+if [ -z "$eff" ]; then
+  if [ "$READ_FAILED" != 0 ]; then
+    eff="could not be read - the bead's comments were NOT fetched, so this is NOT evidence that the author omitted a summary"
+  elif [ -n "${src_idx:-}" ]; then
+    eff="not stated IN THE BLOCK: comment #$src_idx has no EFFECT: line, and there is nothing else to quote"
+  else
+    eff="not stated (no LAND-SUMMARY block was found on this bead; WHAT/WHY come from the bead title/description)"
+  fi
+fi
+
+# ---------- the delta ----------
+# Prefer origin/$BRANCH: the merger merges origin/fleet/<x> (roles/merger.md:20) and a stale local branch
+# must not cause ancestor checks to select an old commit (fleet-agl1).
+target_ref=""
+for cand in "origin/$BRANCH" "$BRANCH"; do
+  git rev-parse --verify -q "$cand" >/dev/null 2>&1 && { target_ref="$cand"; break; }
+done
+tip=$(git rev-parse --short "${target_ref:-unknown}" 2>/dev/null || echo "")
+tip=${tip:-unknown}
+base=""
+for cand in "origin/$D" "$D"; do
+  git rev-parse --verify -q "$cand" >/dev/null 2>&1 || continue
+  base=$(git merge-base "$cand" "${target_ref:-$BRANCH}" 2>/dev/null || true); [ -n "$base" ] && break
+done
+stat=""; ncommits=0; relnotes=""
+if [ -n "$base" ]; then
+  stat=$(git diff --shortstat "$base..${target_ref:-$BRANCH}" 2>/dev/null | sed 's/^ *//')
+  ncommits=$(git rev-list --count "$base..${target_ref:-$BRANCH}" 2>/dev/null || echo 0)
+  # Release-note: lines are read with git's own TRAILER parser, per commit - so only a real trailer block
+  # counts, and prose that happens to start a line with "Release-note:" (which happened in this very branch)
+  # is not mistaken for one.
+  relnotes=""
+  while read -r c; do
+    [ -n "$c" ] || continue
+    relnotes+=$(git log -1 --format=%B "$c" 2>/dev/null | git interpret-trailers --parse 2>/dev/null \
+                 | sed -n 's/^[[:space:]]*[Rr]elease-note:[[:space:]]*//p')
+    relnotes+=$'\n'
+  done < <(git rev-list "$base..${target_ref:-$BRANCH}" 2>/dev/null)
+  relnotes=$(printf '%s' "$relnotes" | awk 'NF' | sed 's/[[:space:]]*$//' | sort -u)
+fi
+
+# ---------- prompt budget ----------
+# roles/common.md goes into EVERY lane prompt on every request, and `fleet sync` refuses to deploy above 16384
+# bytes (bin/fleet check_prompts). A hand-off that states the byte count in prose goes stale the moment the
+# branch moves - measured on this very branch: the hand-off said 13590, a later commit (the fleet-e8op fix) made
+# it 13709, and the reviewer correctly measured 13709. So the number is MEASURED here, from the branch being
+# landed, and printed by the tool rather than quoted by a human.
+budget=""
+if [ -n "$base" ]; then
+  bsz=$((git show "$BRANCH:roles/common.md" 2>/dev/null || true) | wc -c | tr -d ' ')
+  if [ "${bsz:-0}" -gt 0 ]; then
+    if [ "$bsz" -le 16384 ]; then budget="roles/common.md is ${bsz} bytes on $BRANCH (limit 16384: it is in every lane prompt)"
+    else budget="roles/common.md is ${bsz} bytes on $BRANCH - OVER THE 16384 LIMIT, fleet sync will refuse to deploy"; fi
+  fi
+fi
+
+# ---------- review verdict (fleet-qv84, fleet-nxko, fleet-15b5, fleet-t5c0) ----------
+# A review verdict comment carries a line starting with VERDICT: or Reviewer verdict: (roles/reviewer.md).
+# Relayed verdicts (e.g. 'Reviewer verdict: OK on branch...') are accepted (fleet-t5c0).
+# Placeholders (e.g. VERDICT: <word>, VERDICT: <PASS|FAIL>, VERDICT: [verdict], VERDICT: TODO)
+# are ignored so documentation or hand-off templates do not block landing (fleet-15b5).
+# Do not key on the comment author (fleet-15b5): reviewer subagents inherit the author lane's actor.
+# Clearance is attached to a COMMIT or DELTA, not a branch name: if the branch tip moved after
+# the review verdict was posted and the delta changed, clearance is invalidated.
+# ONE line grammar for ordinary verdicts AND withdrawals. Markdown may wrap
+# the label (e.g. **VERDICT:** or _VERDICT:_); sharing the matcher prevents a
+# reviewer withdrawal from becoming invisible while an ordinary PASS parses.
+VPFX='((Review(er('\''s)?)?|Verdict|Merge)([*_]+)?[[:space:]]+)'
+VTOK='VERDICT[*_]*:'
+VHEAD_RE="^[[:space:]*#_]*(${VPFX})?${VTOK}([[:space:]]*(${VPFX})?${VTOK})*[[:space:]*#_]*"
+VLINE_RE="${VHEAD_RE}[^[:space:]]"
+flm_verdict_lines() {
+  grep -iE "$VLINE_RE" <<<"$1" \
+    | grep -ivE 'VERDICT[*_]*:[[:space:]*#_]*(<[^>]+>|\[[^]]*(\||word|verdict|status|placeholder|todo|tbd)[^]]*\]|TODO|TBD|placeholder)'
+}
+flm_verdict_after() { sed -E "s/${VHEAD_RE}//I" <<<"$1" | tr -d '`*' | xargs; }
+# One read of each bead comment. A comment has independent verdict and
+# retraction facets: a reviewer may quote/revise a verdict in the same comment
+# as a withdrawal. Phase 1 only extracts data; all decisions remain unchanged.
+flm_extract_sha() {
+  local t="$1" s=""
+  s=$(grep -iE "^[[:space:]]*Delta:.*\.\.[0-9a-f]{7,40}" <<<"$t" | grep -oE "\.\.[0-9a-f]{7,40}" | tr -d '.' | head -1)
+  [ -z "$s" ] && s=$(grep -oE "(@[[:space:]]*|(commit|tip):?[[:space:]]+)[0-9a-f]{7,40}" <<<"$t" | grep -oE "[0-9a-f]{7,40}" | head -1)
+  printf '%s' "$s"
+}
+flm_named_branch() {
+  local t="$1" b="" ours="${BRANCH#origin/}" seen
+  seen=$(grep -oE "(origin/)?fleet/[A-Za-z0-9._/-]+" <<<"$t" 2>/dev/null | sed 's#^origin/##' | sed 's#[.,;:)]*$##' | sort -u)
+  grep -qxF "$ours" <<<"$seen" && { printf '%s' "$ours"; return 0; }
+  b=$(grep -c . <<<"$seen" 2>/dev/null); b=${b:-0}
+  if [ "$b" -gt 0 ]; then printf '%s' "$(head -1 <<<"$seen")"; return 0; fi
+  printf ''
+}
+# A mixed comment owns TWO facet scopes. Metadata following one verdict label
+# cannot be silently borrowed from a different label in the same comment.
+flm_delta_digest() {  # flm_delta_digest <base> <tip> -> one digest over the DELTA, per file
+  # fleet-6mvlg: the identity of a delta is the change it makes, not the text of its diff. A rebase moves
+  # context lines, hunk headers and index lines; for an unchanged change the changed lines and the context
+  # around them are what stays the same.
+  #
+  # fleet-2bg5n: `-U0` alone threw POSITION away - two deltas that add the same line to the same file at
+  # different places digested identically. ONE line of context either side IS the position: it moves WITH the
+  # change under a rebase (so the primary case still reuses) and it differs when the change sits somewhere
+  # else. The trade is deliberate and it is the safe direction: if main edits a line immediately ADJACENT to
+  # the change, the context anchor differs and REUSE is refused - a fresh review, never a false reuse.
+  #
+  # PER FILE, and the record carries what changed lines cannot: the status letter A/D/M/T (an addition and a
+  # deletion of the same binary blob both digitised to `blob:<sha>` and read as delta-identical, fleet-lczpm),
+  # BOTH modes (a chmod +x emits `old mode`/`new mode` and has no +/- lines at all, fleet-chyz1), and the
+  # path. Rename detection is off everywhere (`--no-renames`) so a rename is a delete PLUS an add and cannot
+  # be confused with a copy that leaves the original in place (fleet-qnuk6).
+  #
+  # The +/- lines are taken from INSIDE A HUNK (after the first @@), never by matching a prefix: a CONTENT
+  # line that itself begins with `--` or `++` renders as `---...`/`+++...` in the diff, so a prefix filter
+  # drops it. Measured: that made two genuinely different deltas digest identically (both empty strings) and
+  # REUSE a delta that was never reviewed - and a false reuse is worse than a false refusal, because it lands
+  # work that was never gated.
+  #
+  # A binary change has no +/- lines, so its record falls back to old->new blob hashes: content-addressed, so
+  # stable across a rebase, and zero for the absent side so add, delete and modify are three records.
+  local base=$1 tip=$2 meta path om nm os ns st body rec out=""
+  while IFS= read -r -d '' meta; do
+    IFS= read -r -d '' path || true
+    [ -n "$meta" ] || continue
+    IFS=' ' read -r om nm os ns st <<<"${meta#:}"
+    body=$(git diff -U1 --no-color --no-ext-diff --no-textconv --no-renames "$base..$tip" -- "$path" 2>/dev/null | awk '
+      /^@@/ { print "H"; inhunk=1; next }
+      !inhunk { next }
+      /^ /  { print " " substr($0,2); next }
+      /^\\/ { print "\\"; next }
+      /^[+-]/ { print substr($0,1,1) substr($0,2); next }
+    ')
+    if [ -n "$body" ]; then
+      rec="$path:$st:$om->$nm:$(printf '%s\n' "$body" | sha256sum | cut -d' ' -f1)"
+    else
+      rec="$path:$st:$om->$nm:blob:$os->$ns"
+    fi
+    out="$out$rec;"
+  done < <(git diff --raw --abbrev=40 --no-renames -z "$base..$tip" 2>/dev/null)
+  printf '%s' "$out" | sha256sum | cut -d' ' -f1
+}
+
+flm_delta_tree_identity() {  # <reviewed_tip> <candidate_tip> <candidate_base> -> true|false
+  # fleet-2bg5n, round 2 (reviewer openai-codex/gpt-6-sol, 2026-10-15): one line of context is NOT a unique
+  # position. In a file with repeated identical neighbourhoods (A/B/C ... A/B/C) a line that MOVES from the
+  # first group to the second digests identically - measured on the reviewer's reproducer, both digests
+  # be8ea8718a14e059d9534481e2b7fe109d18c857c2e9521d2208996abe4fb676 for two DIFFERENT trees - so the digest
+  # record alone would carry a cached clearance onto an unreviewed move. Content cannot fix this by itself:
+  # with identical neighbours there is nothing in the change's own text to tell the two trees apart, and the
+  # thing that does tell them apart (its position) is exactly what a re-cut is allowed to move.
+  #
+  # So REUSE also asks git whether the candidate tip IS the reviewed tip plus the base's own movement: merge
+  # the candidate's base into the reviewed tip and see whether that reproduces the candidate's tree. A pure
+  # re-cut does (main inserts a line above the change and the branch is re-applied on top - the case
+  # fleet-6mvlg exists for, 12ctx1); a moved line does not, because the merge keeps the reviewed position.
+  #
+  # The safe direction is REFUSAL: anything git will not answer - no `merge-tree --write-tree` (git < 2.38),
+  # a conflicted merge, unrelated histories - is `false`, which costs a fresh review instead of landing work
+  # nobody read.
+  local rev=$1 tip=$2 tbase=$3 merged mtree ttree
+  merged=$(git merge-tree --write-tree --no-messages "$rev" "$tbase" 2>/dev/null) || { printf 'false'; return 0; }
+  mtree=$(sed -n 1p <<<"$merged")
+  ttree=$(git rev-parse --verify --quiet "$tip^{tree}" 2>/dev/null || true)
+  case "$mtree" in ''|*[!0-9a-f]*) printf 'false'; return 0 ;; esac
+  [ -n "$ttree" ] && [ "$mtree" = "$ttree" ] && printf 'true' || printf 'false'
+}
+
+flm_facet_scope() {
+  awk -v header="$2" -v verdict_re="$VLINE_RE" '
+    $0 == header && !started { started=1 }
+    started && $0 != header && $0 ~ verdict_re { exit }
+    started { print }
+  ' <<<"$1"
+}
+declare -a flm_unattributed=() flm_text=() flm_who=() flm_at=() flm_v_line=() flm_v_after=() flm_v_token=() flm_r_line=() flm_r_kind=() flm_r_context=() flm_r_conflict=() flm_r_attributed_actor=() flm_pin=() flm_branch=() flm_run=() flm_reviewer_model=() flm_author_model=() flm_mentions=() flm_delta_left=() flm_v_pin=() flm_v_branch=() flm_v_run=() flm_v_delta_left=() flm_r_pin=() flm_r_branch=() flm_r_run=() flm_r_ref=() flm_r_ref_run=() flm_r_ref_model=()
+REV_CAND=""
+while IFS=$'\t' read -r _idx _who _at; do
+  [ -n "$_idx" ] || continue
+  _text=$(jq -r --argjson i "$_idx" '.[$i].text // ""' <<<"$COMMENTS" 2>/dev/null)
+  flm_text[_idx]="$_text"; flm_who[_idx]="$_who"; flm_at[_idx]="$_at"
+  _norm=$(flm_normalize_comment "$_text")
+  _action=$(fleet_verdict_action_text "$_norm")
+  # One parse, two independent facets. A retraction does not remove a PASS
+  # elsewhere in the same comment from the competing-verdict pool.
+  flm_v_line[_idx]=""; flm_v_after[_idx]=""; flm_v_token[_idx]=""
+  flm_r_line[_idx]=""; flm_r_kind[_idx]=""; flm_r_context[_idx]="direct"; flm_r_conflict[_idx]=""
+  flm_r_attributed_actor[_idx]=""
+  while IFS= read -r _line; do
+    [ -n "$_line" ] || continue
+    _after=$(flm_verdict_after "$_line")
+    if fleet_verdict_retraction_label_of "$_after" >/dev/null; then
+      if [ -z "${flm_r_line[_idx]}" ]; then flm_r_line[_idx]="$_line"; flm_r_kind[_idx]=label; fi
+    elif [ -z "${flm_v_line[_idx]}" ]; then
+      flm_v_line[_idx]="$_line"; flm_v_after[_idx]="$_after"
+    fi
+  done < <(flm_verdict_lines "$_action")
+  if [ -n "${flm_v_after[_idx]}" ]; then
+    _after_lc=${flm_v_after[_idx],,}
+    if ! { [[ "$_after_lc" =~ (^|[^a-z])($FLEET_VERDICT_POSITIVE_LOWER)([^a-z]|$) ]] &&
+           [[ "$_after_lc" =~ (^|[^a-z])($FLEET_VERDICT_NEGATIVE_LOWER)([^a-z]|$) ]]; }; then
+      flm_v_token[_idx]=$(fleet_verdict_token_of "${flm_v_after[_idx]}" || true)
+    fi
+  fi
+  if [ -z "${flm_r_line[_idx]}" ]; then
+    flm_r_line[_idx]=$(fleet_verdict_retraction_prose_line "$_action")
+    [ -z "${flm_r_line[_idx]}" ] || flm_r_kind[_idx]=prose
+  fi
+  if [ -n "${flm_r_line[_idx]}" ]; then
+    _prev_line=""; _direct_source=""
+    while IFS= read -r _line; do
+      if [ "$_line" = "${flm_r_line[_idx]}" ] || [[ "${flm_r_line[_idx]}" == "$_line"* && -n "$_line" ]]; then
+        _direct_source="$_line"
+        if [ -z "$(fleet_verdict_attributed_actor "$_direct_source")" ] && [[ "$_prev_line" =~ :[[:space:]]*$ ]]; then
+          _direct_source="$_prev_line"
+        fi
+        break
+      fi
+      if [ -n "$_line" ]; then _prev_line="$_line"; else _prev_line=""; fi
+    done <<<"$_action"
+    flm_r_attributed_actor[_idx]=$(fleet_verdict_attributed_actor "$_direct_source")
+  fi
+  # Formatting is context, NOT an exclusion from retraction consideration.
+  # Preserve every contextual candidate; resolve its author and pin later.
+  _context_rows=$(fleet_verdict_context_lines "$_text")
+  _context_text=$(cut -f2 <<<"$_context_rows")
+  _context_line=""; _context_kind=""; _context_intro=""; _context_row=0
+  _foreign_line=""; _foreign_kind=""; _foreign_intro=""; _foreign_row=0
+  _row=0
+  while IFS=$'\t' read -r _kind _line _intro; do
+    _row=$((_row+1))
+    [ -n "$_line" ] || continue
+    [ -n "$(flm_verdict_lines "$_line")" ] || continue
+    _after=$(flm_verdict_after "$_line")
+    fleet_verdict_retraction_label_of "$_after" >/dev/null || continue
+    _cited=$(fleet_verdict_attributed_actor "$_intro")
+    if [ -n "$_cited" ] && [ "$_cited" != "$_who" ]; then
+      if [ -z "$_foreign_line" ]; then _foreign_line="$_line"; _foreign_kind="$_kind"; _foreign_intro="$_intro"; _foreign_row=$_row; fi
+      continue
+    fi
+    _context_line="$_line"; _context_kind="$_kind"; _context_intro="$_intro"; _context_row=$_row; break
+  done <<<"$_context_rows"
+  if [ -z "$_context_line" ] && [ -n "$_foreign_line" ]; then
+    _context_line="$_foreign_line"; _context_kind="$_foreign_kind"; _context_intro="$_foreign_intro"; _context_row=$_foreign_row
+  fi
+  _context_scope=""
+  if [ "$_context_row" -gt 0 ]; then
+    _row=0
+    while IFS=$'\t' read -r _kind _line _intro; do
+      _row=$((_row+1))
+      [ "$_row" -ge "$_context_row" ] || continue
+      if [ "$_row" -gt "$_context_row" ] && [ -n "$(flm_verdict_lines "$_line")" ]; then break; fi
+      _context_scope+="$_line"$'\n'
+    done <<<"$_context_rows"
+  fi
+  if [ -z "$_context_line" ]; then
+    _context_line=$(fleet_verdict_retraction_prose_line "$_context_text")
+    if [ -n "$_context_line" ]; then
+      _context_kind=contextual-prose; _row=0
+      while IFS=$'\t' read -r _kind _line _intro; do
+        _row=$((_row+1))
+        if [ "$_line" = "$_context_line" ] || [[ "$_context_line" == "$_line"* ]]; then
+          _context_intro="$_intro"; _context_row=$_row; break
+        fi
+      done <<<"$_context_rows"
+    fi
+  fi
+  if [ -n "$_context_line" ]; then
+    if [ -n "${flm_r_line[_idx]}" ]; then
+      # An actual first-person act is not cancelled by an unpinned quoted
+      # example. Only contradictory explicit targets make the act ambiguous.
+      _quoted_pin=$(flm_extract_sha "$_context_text")
+      _direct_pin=$(flm_extract_sha "$_action")
+      if [ -n "$_quoted_pin" ] && [ -n "$_direct_pin" ] && [ "$_quoted_pin" != "$_direct_pin" ]; then
+        flm_r_conflict[_idx]="direct and contextual retractions name different targets in comment #$_idx"
+      fi
+    else
+      flm_r_line[_idx]="$_context_line"; flm_r_kind[_idx]=contextual; flm_r_context[_idx]="$_context_kind"
+      flm_r_attributed_actor[_idx]=$(fleet_verdict_attributed_actor "$_context_intro")
+    fi
+  fi
+  flm_pin[_idx]=""; flm_branch[_idx]=""; flm_run[_idx]=""; flm_reviewer_model[_idx]=""; flm_author_model[_idx]=""
+  flm_mentions[_idx]=""; flm_delta_left[_idx]=""
+  flm_r_ref[_idx]=""; flm_r_ref_run[_idx]=""; flm_r_ref_model[_idx]=""
+  if [ -n "${flm_v_line[_idx]}" ] || [ -n "${flm_r_line[_idx]}" ]; then
+    flm_pin[_idx]=$(flm_extract_sha "$_action")
+    flm_branch[_idx]=$(flm_named_branch "$_action")
+    if [[ "$_action" =~ [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ]]; then
+      flm_run[_idx]=${BASH_REMATCH[0]}
+    fi
+    if [ -z "${flm_pin[_idx]}" ] && [ -n "${flm_v_line[_idx]}" ]; then
+      flm_mentions[_idx]=$(grep -oE '[0-9a-f]{7,40}' <<<"$_action" || true)
+    fi
+    while IFS= read -r _l; do
+      if [[ "$_l" =~ ^[[:space:]]*[Dd][Ee][Ll][Tt][Aa]:.*[[:space:]]+([^[:space:]]+)\.\.[0-9a-f]{7,40} ]]; then
+        flm_delta_left[_idx]=${BASH_REMATCH[1]}; break
+      fi
+    done <<<"$_action"
+    if [[ "$_action" =~ ($FLEET_VERDICT_MODEL_FAMILIES)/ ]]; then
+      _pm=$(fleet_verdict_split_models "${flm_v_line[_idx]}" "$_action" || true)
+      flm_reviewer_model[_idx]=$(printf '%s' "$_pm" | sed -n 1p)
+      flm_author_model[_idx]=$(printf '%s' "$_pm" | sed -n 2p)
+      flm_unattributed[_idx]=$(printf '%s' "$_pm" | sed -n 3p)
+    fi
+  fi
+  flm_v_pin[_idx]=${flm_pin[_idx]}; flm_v_branch[_idx]=${flm_branch[_idx]}; flm_v_run[_idx]=${flm_run[_idx]}; flm_v_delta_left[_idx]=${flm_delta_left[_idx]}
+  flm_r_pin[_idx]=${flm_pin[_idx]}; flm_r_branch[_idx]=${flm_branch[_idx]}; flm_r_run[_idx]=${flm_run[_idx]}
+  if [ "${flm_r_kind[_idx]}" = contextual ]; then
+    flm_r_pin[_idx]=$(flm_extract_sha "${_context_scope:-$_context_text}")
+    flm_r_branch[_idx]=$(flm_named_branch "${_context_scope:-$_context_text}")
+  fi
+  if [ -n "${flm_v_line[_idx]}" ] && [ -n "${flm_r_line[_idx]}" ] && [ "${flm_r_kind[_idx]}" = label ]; then
+    _v_scope=$(flm_facet_scope "$_action" "${flm_v_line[_idx]}")
+    _r_scope=$(flm_facet_scope "$_action" "${flm_r_line[_idx]}")
+    flm_v_pin[_idx]=$(flm_extract_sha "$_v_scope"); flm_v_branch[_idx]=$(flm_named_branch "$_v_scope")
+    flm_r_pin[_idx]=$(flm_extract_sha "$_r_scope"); flm_r_branch[_idx]=$(flm_named_branch "$_r_scope")
+    flm_v_run[_idx]=""; flm_r_run[_idx]=""
+    if [[ "$_v_scope" =~ [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ]]; then flm_v_run[_idx]=${BASH_REMATCH[0]}; fi
+    if [[ "$_r_scope" =~ [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ]]; then flm_r_run[_idx]=${BASH_REMATCH[0]}; fi
+    flm_reviewer_model[_idx]=""; flm_author_model[_idx]=""
+    if [[ "$_v_scope" =~ ($FLEET_VERDICT_MODEL_FAMILIES)/ ]]; then
+      _pm=$(fleet_verdict_split_models "${flm_v_line[_idx]}" "$_v_scope" || true)
+      flm_reviewer_model[_idx]=$(printf '%s' "$_pm" | sed -n 1p)
+      flm_author_model[_idx]=$(printf '%s' "$_pm" | sed -n 2p)
+      flm_unattributed[_idx]=$(printf '%s' "$_pm" | sed -n 3p)
+    fi
+    flm_v_delta_left[_idx]=""
+    while IFS= read -r _l; do
+      if [[ "$_l" =~ ^[[:space:]]*[Dd][Ee][Ll][Tt][Aa]:.*[[:space:]]+([^[:space:]]+)\.\.[0-9a-f]{7,40} ]]; then
+        flm_v_delta_left[_idx]=${BASH_REMATCH[1]}; break
+      fi
+    done <<<"$_v_scope"
+  fi
+  if [ -n "${flm_r_line[_idx]}" ]; then
+    flm_r_ref[_idx]=$(grep -oiE 'comment[[:space:]]+#[0-9]+' <<<"$_action" | grep -oE '[0-9]+' | head -1)
+    flm_r_ref_run[_idx]=$(grep -oiE '(reviewer[[:space:]]+)?run[[:space:]]*(id)?[[:space:]:#]*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' <<<"$_action" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
+    flm_r_ref_model[_idx]=$(grep -oE "($FLEET_VERDICT_MODEL_FAMILIES)/[A-Za-z0-9._-]+" <<<"$_action" | head -1)
+  fi
+  # A comment can have both facets; only its verdict competes for selection.
+  [ -n "${flm_v_line[_idx]}" ] || continue
+  REV_CAND+="$_idx"$'\t'"$_who"$'\t'"$_at"$'\n'
+done < <(jq -r 'to_entries[] | "\(.key)\t\(if (.value.author | type) != "string" or ((.value.author // "") | tostring | gsub("[[:space:]]"; "")) == "" then "?" else .value.author end)\t\(.value.created_at // "?")"' <<<"$COMMENTS" 2>/dev/null)
+
+rev_pick=""; rev_idx=""; rev_who=""; rev_at=""; rev_verdict=""; rev_sha=""; rev_state="NONE"
+rev_cleared=false; rev_unreviewed=0; rev_delta_identical=false; rev_run_id=""
+
+# ---------- reviewer independence: which verdicts may be operative (fleet-ry7m) ----------
+# A verdict comment authored by the BRANCH AUTHOR'S OWN LANE cannot mask a verdict from any other actor:
+# when both exist, only the other-actor verdicts are operative and the author-lane ones are counted and
+# named. This is NOT author keying as a rejection test (fleet-15b5 stands: a reviewer subagent inherits
+# its parent lane's actor, so a same-actor verdict is still eligible when no other-actor verdict exists -
+# the transcribed-subagent path, classified below by the reviewer model it must name).
+REV_POOL="$REV_CAND"; rev_author_ignored=0; rev_author_ignored_shas=""
+if [ -n "$src_who" ] && [ -n "$REV_CAND" ]; then
+  _nonauth=$(awk -F'\t' -v a="$src_who" '$2 != a' <<<"$REV_CAND")
+  _auth=$(awk -F'\t' -v a="$src_who" '$2 == a' <<<"$REV_CAND")
+  if [ -n "$_nonauth" ]; then
+    REV_POOL="$_nonauth"
+    rev_author_ignored=$(grep -c . <<<"$_auth" || true)
+    rev_author_ignored_shas=$(awk -F'\t' '{print $1}' <<<"$_auth" | tr '\n' ' ' | sed 's/ *$//')
+  fi
+fi
+
+# fleet-260l: SELECTION IS A FUNCTION OF A POOL, not a single newest-first walk.
+# The pool used to be everything, walked newest-first with a break on the first candidate that parsed into a
+# verdict - so the WINNER was decided by RECENCY alone, whatever the candidate was pinned to. That is how a
+# verdict pinned to an old sha, posted after a good one, revokes the good one: the newest parseable candidate
+# wins and the stale one is never even reached. It is also how a verdict naming ANOTHER branch becomes
+# operative here, because the pool was never filtered by the branch the verdict names.
+# None of that is visible in the output - the same two comments in the other order report the opposite - and a
+# check whose answer depends on the order of two independent comments is one an operator cannot reason about.
+# So the pool is now FILTERED AND RANKED before the (unchanged) selection body runs on it:
+#   1. candidates pinned to the CURRENT tip, 2. the branch's own candidates, 3. other branches' - and the
+# last is never operative for clearance, only named. Within a rank the newest still wins.
+flm_select() {
+  local SEL_POOL="$1"
+  local latest_unparsed_raw="" sha_conflict=false
+  local -a unparsed_shas=()
+  rev_amb_idx=""; rev_amb_who=""; rev_amb_line=""
+  [ -n "$SEL_POOL" ] || return 0
+
+  while IFS=$'\t' read -r c_idx c_who c_at; do
+    [ -n "$c_idx" ] || continue
+    # THE VERDICT LINE GRAMMAR, in one place (fleet-fudl fault (d)): the token may carry a label prefix.
+    # "VERDICT: PASS", "Reviewer verdict: OK", "Merge verdict: OK" and the ordinary field-label form
+    # "Review verdict: VERDICT: PASS" are all the same record. The prefix words are a closed set, so prose
+    # that merely mentions a verdict ("the pattern a reviewer would paste is: VERDICT: PASS") still does not
+    # match: the label must begin the line and must be one of these words.
+    v_line=${flm_v_line[c_idx]-}
+    c_after=${flm_v_after[c_idx]-}
+    c_raw="$c_after"
+    c_verdict=""
+    c_run_id=${flm_v_run[c_idx]-}
+
+    # The cached facet contains the shared-vocabulary token and any conflict
+    # check. No selection path gets to re-interpret the comment text.
+    c_verdict=${flm_v_token[c_idx]-}
+
+    # Extract reviewed commit sha from Delta, @<sha>, (commit|tip): <sha>, or scan branch commits
+    c_sha=${flm_v_pin[c_idx]-}
+    if [ -z "$c_sha" ] && [ -n "$base" ] && [ -n "$tip" ] && [ "$tip" != "unknown" ]; then
+      for c in $(git rev-list "$base..${target_ref:-$BRANCH}" 2>/dev/null); do
+        if grep -qF "${c:0:7}" <<<"${flm_mentions[c_idx]-}"; then c_sha=${c:0:7}; break; fi
+      done
+    fi
+
+    if [ -z "$c_verdict" ]; then
+      # Latest candidate does not parse into a verdict token (prose or invalid token).
+      # Fall back to previous candidate comments instead of immediately refusing (fleet-0hs7).
+      if [ -z "$latest_unparsed_raw" ]; then
+        latest_unparsed_raw="$c_raw"
+        rev_amb_idx="$c_idx"; rev_amb_who="$c_who"; rev_amb_line="$v_line"
+      fi
+      [ -n "$c_sha" ] && unparsed_shas+=("$c_sha")
+      continue
+    fi
+
+    # Candidate parsed into a valid verdict. Check if any newer unparsed candidate specified a conflicting SHA.
+    if [ -n "$c_sha" ] && [ "${#unparsed_shas[@]}" -gt 0 ]; then
+      c_full=$(git rev-parse -q --verify "$c_sha^{commit}" 2>/dev/null || echo "$c_sha")
+      for u_sha in "${unparsed_shas[@]}"; do
+        u_full=$(git rev-parse -q --verify "$u_sha^{commit}" 2>/dev/null || echo "$u_sha")
+        if [ -n "$u_full" ] && [ -n "$c_full" ] && [ "$u_full" != "$c_full" ]; then
+          sha_conflict=true
+          raw_verdict="${latest_unparsed_raw:-$c_raw}"
+          [ -n "$rev_amb_idx" ] || { rev_amb_idx="$c_idx"; rev_amb_who="$c_who"; rev_amb_line="$v_line"; }
+          break 2
+        fi
+      done
+    fi
+
+    rev_pick="$c_idx"
+    rev_idx="$c_idx"
+    rev_who="$c_who"
+    rev_at="$c_at"
+    verdict_line="$v_line"
+    after_last="$c_after"
+    raw_verdict="$c_raw"
+    rev_verdict="$c_verdict"
+    rev_run_id="$c_run_id"
+    rev_sha="$c_sha"
+    break
+  done < <(tac <<<"$SEL_POOL")
+
+  if [ "$sha_conflict" = true ]; then
+    rev_verdict=""
+    rev_state="AMBIGUOUS"
+    rev_cleared=false
+  elif [ -z "$rev_verdict" ]; then
+    raw_verdict="${latest_unparsed_raw:-}"
+    rev_state="AMBIGUOUS"
+    rev_cleared=false
+  elif [ -n "$rev_sha" ] && [ -n "$tip" ] && [ "$tip" != "unknown" ]; then
+    rev_full=$(git rev-parse -q --verify "$rev_sha^{commit}" 2>/dev/null || echo "")
+    tip_full=$(git rev-parse -q --verify "${target_ref:-$BRANCH}^{commit}" 2>/dev/null || echo "")
+    if [ -n "$rev_full" ] && [ -n "$tip_full" ]; then
+      if [ "$rev_full" = "$tip_full" ]; then
+        rev_state="CURRENT"
+        # POSITIVE IS THE SHARED DECISION (fleet-fudl), not a list retyped here. When this was a second
+        # hardcoded word list, the parser accepted HOLDS as a verdict and THIS line then refused the landing
+        # and stripped the merge-queue label: the review was read correctly and thrown away one branch later.
+        if fleet_verdict_is_positive "$rev_verdict"; then rev_cleared=true; else rev_cleared=false; fi
+      elif git merge-base --is-ancestor "$rev_full" "$tip_full" 2>/dev/null; then
+        rev_state="STALE"
+        rev_unreviewed=$(git rev-list --count "$rev_full..$tip_full" 2>/dev/null || echo 0)
+        rev_cleared=false
+      else
+        rev_state="DIVERGED"
+        rev_cleared=false
+      fi
+
+      # DELTA-IDENTITY FALLBACK (fleet-15b5, fleet-7347):
+      # When rev_sha does not equal tip, compare the reviewed delta against the current tip's
+      # own delta for the branch's files. A rebase changes commit SHAs but preserves the delta.
+      # If the delta is byte-identical and the verdict was positive, clearance holds.
+      if [ "$rev_cleared" = false ] && [ -n "$base" ]; then
+        rev_base=""
+        explicit_base_invalid=false
+        # Extract explicit left-side base token from Delta: ... <token>..<sha>
+        delta_left=${flm_v_delta_left[rev_idx]-}
+        if [ -n "$delta_left" ]; then
+          case "${delta_left,,}" in
+            base|merge-base)
+              # Standard keyword indicating merge-base with main; infer below
+              ;;
+            *)
+              if git rev-parse -q --verify "$delta_left^{commit}" >/dev/null 2>&1 && git merge-base --is-ancestor "$delta_left" "$rev_full" 2>/dev/null; then
+                rev_base=$(git rev-parse -q --verify "$delta_left^{commit}" 2>/dev/null || echo "")
+              else
+                explicit_base_invalid=true
+              fi
+              ;;
+          esac
+        fi
+        if [ "$explicit_base_invalid" = false ] && [ -z "$rev_base" ]; then
+          for cand in "origin/$D" "$D"; do
+            git rev-parse --verify -q "$cand" >/dev/null 2>&1 || continue
+            rev_base=$(git merge-base "$cand" "$rev_full" 2>/dev/null || true)
+            [ -n "$rev_base" ] && break
+          done
+        fi
+
+        tip_base="$base"
+
+        # Strict base verification: both bases must be valid ancestors and distinct from their commits
+        if [ -n "$rev_base" ] && [ -n "$tip_base" ] && \
+           git merge-base --is-ancestor "$rev_base" "$rev_full" 2>/dev/null && \
+           git merge-base --is-ancestor "$tip_base" "$tip_full" 2>/dev/null && \
+           [ "$rev_base" != "$rev_full" ] && [ "$tip_base" != "$tip_full" ]; then
+
+          rev_files=$(git diff --no-renames --name-only "$rev_base..$rev_full" 2>/dev/null | sort -u)
+          tip_files=$(git diff --no-renames --name-only "$tip_base..$tip_full" 2>/dev/null | sort -u)
+
+          if [ -n "$tip_files" ] && [ "$rev_files" = "$tip_files" ]; then
+            # fleet-6mvlg: compare the CHANGE, not the diff text. This used to compare `git diff --binary`
+            # byte for byte, but a rebase that moves only CONTEXT rewrites the diff of an unchanged delta:
+            # the context lines move, the hunk header changes (@@ -3 +3 @@ -> @@ -4 +4 @@ because the change
+            # now sits at a different line) and the index blob-hash line changes. So the byte comparison
+            # refused a REUSE whose delta was genuinely identical - and every cleared branch that is re-cut
+            # when main moves goes down this path.
+            #
+            # Measured (fleet-6mvlg; fixture built once from fixed bases, content unchanged, main moved above
+            # the change): `--binary` bytes differ (2c44dacc vs f597203a); patch-id differs; raw `git diff
+            # -U0` bytes STILL differ (the @@ header and the index line move too, which is why -U0 alone is not
+            # the instrument); the added/removed LINES and one line of context either side (flm_delta_digest)
+            # are identical. A changed delta still differs (007b2104 vs f7ac22a2), so the digest discriminates.
+            rev_digest=$(flm_delta_digest "$rev_base" "$rev_full")
+            tip_digest=$(flm_delta_digest "$tip_base" "$tip_full")
+            # ...and the POSITION, which the record cannot express (fleet-2bg5n round 2): a move between two
+            # identical neighbourhoods digests alike. Both answers must agree before a clearance carries.
+            tree_identity=$(flm_delta_tree_identity "$rev_full" "$tip_full" "$tip_base")
+
+            delta_match=false
+            if [ -n "$rev_digest" ] && [ "$rev_digest" = "$tip_digest" ] && [ "$tree_identity" = true ]; then
+              delta_match=true
+            fi
+
+            if [ "$delta_match" = true ]; then
+              rev_state="CURRENT"
+              rev_delta_identical=true
+              # same shared decision as above - never a second word list
+              if fleet_verdict_is_positive "$rev_verdict"; then rev_cleared=true; else rev_cleared=false; fi
+            fi
+          fi
+        fi
+      fi
+    else
+      rev_state="UNRESOLVED"
+      rev_cleared=false
+    fi
+  else
+    rev_state="UNPINNED"
+    rev_cleared=false
+  fi
+}
+
+# ---------- fleet-260l: rank the pool by PIN QUALITY, then select ----------
+# Extract the reviewed sha from a comment with the SAME three rules the selection body uses, so a prefilter
+# cannot disagree with the selector about what a candidate is pinned to.
+if [ -n "$REV_POOL" ]; then
+  flm_tip_full=$(git rev-parse -q --verify "${target_ref:-$BRANCH}^{commit}" 2>/dev/null || echo "")
+  POOL_TIP=""; POOL_OWN=""; POOL_OTHER=""; flm_newer_passed=""
+  while IFS=$'\t' read -r c_idx c_who c_at; do
+    [ -n "$c_idx" ] || continue
+    c_sha=${flm_v_pin[c_idx]-}
+    c_branch=${flm_v_branch[c_idx]-}
+    ours="${BRANCH#origin/}"
+    c_sha_full=""
+    [ -n "$c_sha" ] && c_sha_full=$(git rev-parse -q --verify "$c_sha^{commit}" 2>/dev/null || echo "")
+    if [ -z "$c_branch" ] && [ -n "$c_sha_full" ]; then
+      if [ -n "$flm_tip_full" ] && [ "$c_sha_full" = "$flm_tip_full" ]; then
+        c_branch="$ours"
+      elif git merge-base --is-ancestor "$c_sha_full" "${target_ref:-$BRANCH}" 2>/dev/null; then
+        c_branch="$ours"
+      else
+        _other_b=$(git for-each-ref --format='%(refname:short)' --contains "$c_sha_full" refs/remotes/origin/fleet refs/heads/fleet 2>/dev/null | sed 's#^origin/##' | grep -vFx "$ours" | head -1 || true)
+        [ -n "$_other_b" ] && c_branch="$_other_b"
+      fi
+    fi
+    if [ -n "$c_branch" ] && [ "$c_branch" != "$ours" ]; then
+      POOL_OTHER+="$c_idx"$'\t'"$c_who"$'\t'"$c_at"$'\t'"$c_sha"$'\t'"$c_branch"$'\n'
+      continue
+    fi
+    POOL_OWN+="$c_idx"$'\t'"$c_who"$'\t'"$c_at"$'\n'
+    if [ -n "$c_sha_full" ] && [ -n "$flm_tip_full" ] && [ "$c_sha_full" = "$flm_tip_full" ]; then
+      POOL_TIP+="$c_idx"$'\t'"$c_who"$'\t'"$c_at"$'\n'
+    fi
+  done <<<"$REV_POOL"
+
+  # Select from the best non-empty rank. Pool order is comment order, and flm_select walks it newest-first.
+  rev_disagree=""
+  if [ -n "$POOL_TIP" ]; then
+    flm_select "$POOL_TIP"
+    # Disagreement inside the winning rank. The record must be able to hold two verdicts on one tip without
+    # silently deciding between them - a reviewer revising itself is legitimate - and WHICH ONE WINS IS ORDER
+    # (fleet-vfsu3). The selection above already took the newest candidate in this rank; the rule that then
+    # overrode it with the negative candidates whatever their time only ever made sense in ONE direction (a later
+    # FAIL must not be retired by an older PASS) and applied it to both: a LATER PASS could not retire an EARLIER
+    # FAIL at the same sha. That is either a reviewer revising its reading UP or a FAIL from an earlier round whose
+    # comment names this same commit, and the operator-visible result was a branch that could not land -
+    # 'review verdict was FAIL for commit <tip>' with the operative verdict being a later PASS on that commit
+    # (gendn, 2026-10-14); the workaround was to brief a THIRD reviewer on the literal phrasing this parser
+    # accepts, which is the tool deciding and the review decoration. So the tie-break is the later of the two
+    # newest disagreeing candidates, and it is STATED. The conservative direction is unchanged and still refuses:
+    # a later FAIL at one tip wins here exactly as it did before (35p-35r).
+    if [ -n "$rev_idx" ]; then
+      flm_neg=""; flm_have_pos=0; flm_have_neg=0; flm_pos_idx=""; flm_pos_tok=""; flm_neg_idx=""; flm_neg_tok=""; flm_unreadable=""; flm_unread_idx=""; flm_unread_who=""; flm_unread_line=""; flm_unread_raw=""; flm_unread_kind=""
+      while IFS=$'\t' read -r c_idx c_who c_at; do
+        [ -n "$c_idx" ] || continue
+        cv_line=${flm_v_line[c_idx]-}
+        [ -n "$cv_line" ] || continue
+        c_after_chk=${flm_v_after[c_idx]-}
+        tok=${flm_v_token[c_idx]-}
+        # TWO KINDS OF UNREADABLE VERDICT LINE, and both matter because flm_select can use neither: one whose line
+        # carries no readable verdict token at all ('PASS/FAIL', 'OK/FAIL', prose), and one that carries BOTH a
+        # positive and a negative token (flm_select empties that one). A verdict-shaped comment the selector cannot
+        # use is not a clearance and, when it is NEWER than the verdict the tool did read, it may not be passed over
+        # either - the fail-closed rule below. Recording it here rather than `continue`ing is the difference between
+        # "the tool did not use that comment" and "the tool never saw it".
+        if [ -z "$tok" ]; then
+          flm_unreadable+="#$c_idx "
+          flm_unread_idx="$c_idx"; flm_unread_who="$c_who"; flm_unread_line="$cv_line"; flm_unread_raw="$c_after_chk"
+          flm_unread_kind="its verdict line carries no readable verdict token"
+          continue
+        fi
+        # A comment that argues with itself is not a clearance, and flm_select EMPTIES its verdict for that shape
+        # rather than selecting it - so this scan must not classify it as a polarity either (fleet-xw3na). Without
+        # this the note named a comment the selector had refused as "the operative one" (measured: #2 'PASS (was
+        # FAIL)' reported as operative while the operative verdict was #1's FAIL) and could print one index as both
+        # the superseded AND the operative candidate. The rejection is the SAME expression flm_select uses, over
+        # the ONE shared vocabulary - not a second polarity rule that can drift from it.
+        c_after_lc=$(printf '%s' "$c_after_chk" | tr '[:upper:]' '[:lower:]')
+        c_chk_pos=0; c_chk_neg=0
+        [[ "$c_after_lc" =~ (^|[^a-z])($FLEET_VERDICT_POSITIVE_LOWER)([^a-z]|$) ]] && c_chk_pos=1
+        [[ "$c_after_lc" =~ (^|[^a-z])($FLEET_VERDICT_NEGATIVE_LOWER)([^a-z]|$) ]] && c_chk_neg=1
+        if [ "$c_chk_pos" = 1 ] && [ "$c_chk_neg" = 1 ]; then
+          flm_unreadable+="#$c_idx "
+          # The NEWEST unreadable one is kept whole, because an unreadable verdict line that is NEWER than the
+          # verdict the tool did read is not something it may pass over - see the fail-closed rule below.
+          flm_unread_idx="$c_idx"; flm_unread_who="$c_who"; flm_unread_line="$cv_line"; flm_unread_raw="$c_after_chk"
+          flm_unread_kind="its verdict line holds BOTH a positive and a negative token"
+          continue
+        fi
+        if fleet_verdict_is_positive "$tok"; then
+          flm_have_pos=1; flm_pos_idx="$c_idx"; flm_pos_tok="$tok"
+        else
+          flm_have_neg=1; flm_neg_idx="$c_idx"; flm_neg_tok="$tok"; flm_neg+="$c_idx"$'\t'"$c_who"$'\t'"$c_at"$'\n'
+        fi
+      done <<<"$POOL_TIP"
+      flm_unreadable_clause=""
+      [ -n "$flm_unreadable" ] && flm_unreadable_clause="; also NOT used: ${flm_unreadable% } (a verdict line that does not say ONE thing - no readable verdict token, or both a positive and a negative one - is not a clearance)"
+      # FAIL CLOSED ON A NEWER UNREADABLE VERDICT LINE (fleet-xw3na, ruled by coord after the author refuted his own
+      # "message-only" claim): a verdict-shaped comment at this pin that the tool cannot read, and that is NEWER than
+      # the verdict it did read, is NOT something it may pass over. This is not a new rule - it is the rule this tool
+      # already applies to an unparseable verdict ('UNPARSEABLE IS NOT A DECISION', fleet-fudl) applied consistently:
+      # k1lm already turns a NEWER unparseable verdict naming a different commit into AMBIGUOUS, and NONE refuses. The
+      # asymmetry decides it: an unwanted PASS is irreversible and a named refusal is recoverable, and a tool that
+      # lands over a comment reading FAIL is a parse rule overriding a human. The missing piece was measurable - with
+      # only the message fixed, the shape '#1 FAIL, #2 PASS, #3 FAIL (was PASS)' cleared where it had refused before
+      # (the old override had reached for the unreadable line as if it were a negative verdict). The state is
+      # AMBIGUOUS because that is exactly what the tool means: the newest verdict line at this pin cannot be read,
+      # so nothing here is a clearance. It does NOT strip the queue label - an ambiguity changes no state.
+      # ONLY WHEN CLEARANCE WOULD OTHERWISE HAPPEN. The rule is that an unreadable newer line "is not evidence of
+      # clearance" - so it is applied where clearance is the thing at stake. When the verdict the tool read is
+      # already NEGATIVE the existing FAIL path is both sufficient and more actionable: it refuses AND de-queues
+      # (strips merge-queue, labels review-failed), which AMBIGUOUS deliberately does not do because an ambiguity
+      # changes no state. Without this guard a formatting problem in a newer comment would MASK a genuine FAIL and
+      # leave a failed bead sitting in the queue - measured: 27 of 180 matrix cases changed state without changing
+      # the clearance at all, which is how this guard was found.
+      if [ -n "${flm_unread_idx:-}" ] && [ "${flm_unread_idx:-0}" -gt "${rev_idx:-0}" ] && fleet_verdict_is_positive "${rev_verdict:-}"; then
+        rev_state="AMBIGUOUS"
+        rev_cleared=false
+        raw_verdict="${flm_unread_raw:-}"
+        rev_amb_idx="$flm_unread_idx"; rev_amb_who="$flm_unread_who"; rev_amb_line="$flm_unread_line"
+        rev_disagree="the NEWEST verdict comment on the SAME tip (#$flm_unread_idx by $flm_unread_who) is unreadable, so it is neither a clearance nor something to pass over: ${flm_unread_kind:-its verdict line cannot be read}. The verdict this tool did read is #$rev_idx ${rev_verdict}. Restate the later verdict with one token, or withdraw the earlier one - the tool refuses rather than choosing for you (fleet-xw3na, fail-closed)"
+      elif [ "$flm_have_pos" = 1 ] && [ "$flm_have_neg" = 1 ] && [ "$flm_pos_idx" != "$flm_neg_idx" ]; then
+        flm_win_idx="$flm_pos_idx"; flm_win_tok="$flm_pos_tok"
+        flm_lose_idx="$flm_neg_idx"; flm_lose_tok="$flm_neg_tok"
+        if [ "${flm_neg_idx:-0}" -gt "${flm_pos_idx:-0}" ]; then
+          flm_select "$flm_neg"
+          flm_win_idx="$rev_idx"; flm_win_tok="$rev_verdict"
+          flm_lose_idx="$flm_pos_idx"; flm_lose_tok="$flm_pos_tok"
+        fi
+        # Reported whenever the two exist, whichever won: a clearance that reversed because a second verdict
+        # appeared must SAY SO, or the reversal looks arbitrary and a reader cannot tell a revision from a mistake.
+        # It names BOTH candidates by index and token and says which one the tool used and on what basis, so the
+        # operator can see a superseded verdict rather than having to guess which of two comments was read.
+        rev_disagree="two verdicts on the SAME tip disagree (#$flm_lose_idx says $flm_lose_tok, #$flm_win_idx says $flm_win_tok); the LATER candidate (#$flm_win_idx) is the operative one - a reviewer revising itself is legitimate, and the order of the comments is the only evidence of which reading is current"
+        rev_disagree+="$flm_unreadable_clause"
+      elif [ -n "$flm_unreadable" ]; then
+        # Unreadable verdict comments that did NOT stop the decision - either because they are OLDER than the verdict
+        # the tool read (which supersedes them), or because the verdict it read already refuses on its own. Either
+        # way the note says which comment was NOT used, which shape it was, and which verdict stands, rather than
+        # reporting a disagreement between two comments when only one of them was eligible (fleet-xw3na).
+        if [ -n "${flm_unread_idx:-}" ] && [ "${flm_unread_idx:-0}" -gt "${rev_idx:-0}" ]; then
+          rev_disagree="a NEWER verdict comment on the SAME tip (${flm_unreadable% }) is unreadable and was NOT used: ${flm_unread_kind:-its verdict line cannot be read}. It is not what this refusal rests on - the operative verdict is #${rev_idx:-?} ${rev_verdict:-none}, and it refuses on its own - but a reader should know the NEWEST verdict line at this pin could not be read (the fail-closed rule applies to clearance)"
+        else
+          rev_disagree="an older verdict comment on the SAME tip is unreadable and was NOT used (${flm_unreadable% }: a verdict line that does not say ONE thing - no readable verdict token, or both a positive and a negative one - is not a clearance); the operative verdict is #${rev_idx:-?} ${rev_verdict:-none}"
+        fi
+      fi
+    fi
+  elif [ -n "$POOL_OWN" ]; then
+    flm_select "$POOL_OWN"
+  fi
+
+  # k1lm's rule must survive the ranking. A newer comment on THIS branch that carries a VERDICT line the tool
+  # cannot parse into a token, and names a DIFFERENT commit, is the tool's signal that a later hand-off
+  # contradicted this pin - and selecting from the tip-pinned rank would HIDE exactly that comment, because the
+  # reason it cannot be chosen is that its pin is not the tip. So it is checked here over the BRANCH's own
+  # candidates rather than over the rank, and it wins: AMBIGUOUS, no clearing.
+  if [ -n "$rev_idx" ] && [ -n "$POOL_TIP" ]; then
+    rev_full_now=$(git rev-parse -q --verify "${rev_sha:-$tip}^{commit}" 2>/dev/null || echo "")
+    while IFS=$'\t' read -r c_idx c_who c_at; do
+      [ -n "$c_idx" ] || continue
+      [ "$c_idx" -gt "$rev_idx" ] || continue
+      cv_line=${flm_v_line[c_idx]-}
+      [ -n "$cv_line" ] || continue
+      c_after_chk=${flm_v_after[c_idx]-}
+      [ -z "${flm_v_token[c_idx]-}" ] || continue
+      c_sha_chk=${flm_v_pin[c_idx]-}; [ -n "$c_sha_chk" ] || continue
+      c_full_chk=$(git rev-parse -q --verify "$c_sha_chk^{commit}" 2>/dev/null || echo "")
+      [ -n "$c_full_chk" ] && [ -n "$rev_full_now" ] && [ "$c_full_chk" != "$rev_full_now" ] || continue
+      rev_state="AMBIGUOUS"
+      rev_cleared=false
+      raw_verdict="$c_after_chk"
+      rev_amb_idx="$c_idx"; rev_amb_who="$c_who"; rev_amb_line="$cv_line"
+      break
+    done <<<"$POOL_OWN"
+  fi
+
+  # A verdict in a LOWER rank that is NEWER than the winner is reported, never merged in: the operator has to
+  # be able to see that two comments exist and which one won, or the resetting of a clearance looks arbitrary.
+  if [ -n "$rev_idx" ]; then
+    while IFS=$'\t' read -r c_idx c_who c_at c_sha c_branch; do
+      [ -n "$c_idx" ] || continue
+      [ "$c_idx" -gt "$rev_idx" ] || continue
+      flm_newer_passed+="  - comment #$c_idx by $c_who at $c_at names branch $c_branch (not origin/${BRANCH#origin/}) and was NOT used"$'\n'
+    done < <(printf '%s' "$POOL_OTHER")
+    if [ -n "$POOL_TIP" ] && [ -n "$POOL_OWN" ]; then
+      while IFS=$'\t' read -r c_idx c_who c_at; do
+        [ -n "$c_idx" ] || continue
+        [ "$c_idx" -gt "$rev_idx" ] || continue
+        grep -qE "^$c_idx"$'\t' <<<"$POOL_TIP" && continue
+        flm_newer_passed+="  - comment #$c_idx by $c_who at $c_at is pinned to an older commit and was NOT used"$'\n'
+      done < <(printf '%s' "$POOL_OWN")
+    fi
+  elif [ -n "$POOL_OTHER" ]; then
+    # No own-branch candidate at all: the only verdicts on this bead are about ANOTHER branch. Refuse and SAY
+    # which branch and which comment, rather than reporting a clearance for a branch nobody reviewed - or,
+    # worse, a stale tip on a branch that was never the subject. No verdict token is parsed here on purpose:
+    # the reason this refuses is the BRANCH, and inventing a PASS/FAIL reading for a verdict about someone
+    # else's branch would be a second, quieter way of letting it stand in for this one.
+    IFS=$'\t' read -r rev_idx rev_who rev_at rev_sha rev_branch <<<"$(head -1 <<<"$POOL_OTHER")"
+    rev_verdict=""
+    rev_state="OTHER-BRANCH"
+    rev_cleared=false
+    raw_verdict=""
+  fi
+fi
+
+# ---------- resolve first-class retractions against the selected verdict ----------
+# A comment has two facets, not one kind: even a comment containing both PASS
+# and WITHDRAWN keeps its PASS in the candidate pool. Each retraction facet is
+# classified ONCE here; every output path uses that decision. A mismatched pin
+# is ambiguous, never an invisible comment or a state-changing withdrawal.
+rev_withdrawn_idx=""; rev_withdrawn_who=""; rev_withdrawn_at=""; rev_withdrawn_line=""
+flm_retraction_ambiguous=""; flm_retraction_idx=""; flm_retraction_line=""
+flm_retraction_records=""
+declare -a flm_r_resolved_outcome flm_r_resolved_reason
+flm_resolve_retraction() {
+  local w_idx="$1" actor="${flm_who[$1]-?}" pin="${flm_r_pin[$1]-}" branch="${flm_r_branch[$1]-}"
+  local source_idx="$1" target_full="" pin_full="" tip_full="" ref="" found=0 i
+  flm_r_outcome=NOT-APPLICABLE; flm_r_reason="no live operative clearance"
+  [ "$rev_state" = CURRENT ] && [ "$rev_cleared" = true ] && [ -n "$rev_idx" ] || return 0
+  if [ "$w_idx" -lt "$rev_idx" ]; then flm_r_reason="older than operative verdict #$rev_idx"; return 0; fi
+  if [ -n "${flm_r_conflict[w_idx]-}" ]; then
+    flm_r_outcome=AMBIGUOUS; flm_r_reason="${flm_r_conflict[w_idx]}; cannot determine whose act it is for tip $tip"; return 0
+  fi
+  if [ "$w_idx" -eq "$rev_idx" ]; then
+    flm_r_outcome=AMBIGUOUS
+    flm_r_reason="comment #$rev_idx contains both $rev_verdict and a retraction; it cannot revoke itself or clear tip $tip"
+    return 0
+  fi
+  if [[ -z "${actor//[[:space:]]/}" || "$actor" = '?' || "$actor" = null || "$actor" = unknown ]] ||
+     [[ -z "${rev_who//[[:space:]]/}" || "$rev_who" = '?' || "$rev_who" = null || "$rev_who" = unknown ]]; then
+    flm_r_outcome=AMBIGUOUS; flm_r_reason="retraction actor cannot be attributed (author lookup failed: '$actor'; operative reviewer: '$rev_who') for verdict #$rev_idx $rev_verdict ($rev_sha; tip $tip)"; return 0
+  fi
+  if [ -n "${flm_r_attributed_actor[w_idx]-}" ] && [ "${flm_r_attributed_actor[w_idx]}" != "$actor" ]; then
+    if [ -z "${flm_r_ref[w_idx]-}${flm_r_ref_run[w_idx]-}${flm_r_ref_model[w_idx]-}" ]; then
+      # Explicitly reproduced words are evidence. A primary RECORD pointer,
+      # even one that cites another reviewer, is never a quotation exemption.
+      flm_r_reason="contextual wording explicitly attributed to previous reviewer ${flm_r_attributed_actor[w_idx]}, not this comment's actor $actor (no primary-record pointer)"; return 0
+    fi
+    if [ "$actor" = "$rev_who" ]; then
+      flm_r_outcome=AMBIGUOUS; flm_r_reason="operative reviewer $actor cites a different reviewer's primary withdrawal; cannot treat it as this reviewer's own act for tip $tip"; return 0
+    fi
+    # Foreign-actor relays must resolve the cited primary reviewer record.
+  fi
+  if [ "${flm_r_kind[w_idx]-}" = contextual ] && [ -z "$pin" ] && [ -z "${flm_r_attributed_actor[w_idx]-}" ]; then
+    flm_r_outcome=AMBIGUOUS; flm_r_reason="contextual retraction in comment #$w_idx has no target pin or resolvable attribution; cannot tell whose act it is for tip $tip"; return 0
+  fi
+  if [ "$actor" != "$rev_who" ]; then
+    ref=${flm_r_ref[w_idx]-}
+    if [ -z "$ref" ] && [ -z "${flm_r_ref_run[w_idx]-}" ] && [ -z "${flm_r_ref_model[w_idx]-}" ]; then
+      flm_r_reason="different reviewer without a primary-record pointer"; return 0
+    fi
+    if [ -z "$ref" ]; then
+      for ((i=0; i<${#flm_text[@]}; i++)); do
+        [ "${flm_who[i]-}" = "$rev_who" ] || continue
+        # An exact run pointer takes precedence over a broader model name.
+        # A false run ID must not become a successful model-based citation.
+        if { [ -n "${flm_r_ref_run[w_idx]-}" ] && [ "${flm_r_run[i]-}" = "${flm_r_ref_run[w_idx]}" ]; } ||
+           { [ -z "${flm_r_ref_run[w_idx]-}" ] && [ -n "${flm_r_ref_model[w_idx]-}" ] && [ "${flm_reviewer_model[i]-}" = "${flm_r_ref_model[w_idx]}" ]; }; then
+          ref=$i; found=$((found+1))
+        fi
+      done
+      [ "$found" = 1 ] || { flm_r_outcome=AMBIGUOUS; flm_r_reason="foreign actor $actor cites reviewer run/model but the primary record is not unique or cannot be resolved for verdict #$rev_idx $rev_verdict ($rev_sha; tip $tip)"; return 0; }
+    fi
+    if [ -z "${flm_text[ref]+yes}" ] || [ "${flm_who[ref]-}" != "$rev_who" ] || [ -z "${flm_r_line[ref]-}" ]; then
+      flm_r_outcome=AMBIGUOUS
+      flm_r_reason="foreign actor $actor cites comment #$ref as a reviewer retraction, but it is missing or not a retraction by $rev_who; cannot resolve verdict #$rev_idx $rev_verdict ($rev_sha; tip $tip)"
+      return 0
+    fi
+    if [ "$ref" -ge "$w_idx" ] || [ "${flm_r_resolved_outcome[ref]-}" != WITHDRAWN ]; then
+      flm_r_outcome=AMBIGUOUS
+      flm_r_reason="foreign actor $actor cites reviewer comment #$ref, but that primary facet resolved to ${flm_r_resolved_outcome[ref]:-UNRESOLVED}, not WITHDRAWN (${flm_r_resolved_reason[ref]:-no earlier resolution}); cannot carry a non-operative retraction for tip $tip"
+      return 0
+    fi
+    source_idx=$ref; pin=${flm_r_pin[ref]-}; branch=${flm_r_branch[ref]-}
+    if [ "$source_idx" -le "$rev_idx" ]; then flm_r_reason="cited retraction #$source_idx is older than operative verdict #$rev_idx"; return 0; fi
+  fi
+  if [ -n "$branch" ] && [ "$branch" != "${BRANCH#origin/}" ]; then
+    flm_r_reason="retraction names foreign branch $branch, not origin/$BRANCH"; return 0
+  fi
+  if [ "$source_idx" = "$rev_idx" ]; then
+    flm_r_outcome=AMBIGUOUS; flm_r_reason="comment #$rev_idx contains both a verdict and its own retraction; cannot clear $rev_verdict ($rev_sha; tip $tip)"; return 0
+  fi
+  if [ -n "$pin" ]; then
+    pin_full=$(git rev-parse -q --verify "$pin^{commit}" 2>/dev/null || true)
+    target_full=$(git rev-parse -q --verify "$rev_sha^{commit}" 2>/dev/null || true)
+    if [ "$rev_delta_identical" = true ]; then tip_full=$(git rev-parse -q --verify "$tip^{commit}" 2>/dev/null || true); fi
+    if [ -z "$pin_full" ] || { [ "$pin_full" != "$target_full" ] && [ "$pin_full" != "$tip_full" ]; }; then
+      flm_r_outcome=AMBIGUOUS
+      flm_r_reason="retraction #$source_idx pin $pin does not resolve to operative verdict #$rev_idx $rev_verdict for $rev_sha (current tip $tip); cannot tell which clearance it revokes"
+      return 0
+    fi
+  elif awk -F'\t' -v selected="$rev_idx" -v withdrawn="$source_idx" -v author="$rev_who" \
+    '$1 > selected && $1 < withdrawn && $2 == author { found=1 } END { exit !found }' <<<"$REV_CAND"; then
+    flm_r_outcome=AMBIGUOUS
+    flm_r_reason="unpinned retraction #$source_idx follows another verdict by $rev_who after operative #$rev_idx $rev_verdict ($rev_sha; tip $tip); target is not unique"
+    return 0
+  fi
+  flm_r_outcome=WITHDRAWN
+  flm_r_reason="reviewer retracted operative verdict #$rev_idx $rev_verdict ($rev_sha; tip $tip) in comment #$source_idx"
+}
+for ((flm_i=0; flm_i<${#flm_text[@]}; flm_i++)); do
+  [ -n "${flm_r_line[flm_i]-}" ] || continue
+  flm_resolve_retraction "$flm_i"
+  flm_r_resolved_outcome[flm_i]=$flm_r_outcome
+  flm_r_resolved_reason[flm_i]=$flm_r_reason
+  flm_retraction_records+=$(jq -cn --argjson i "$flm_i" --arg who "${flm_who[flm_i]-}" \
+    --arg line "${flm_r_line[flm_i]}" --arg pin "${flm_r_pin[flm_i]}" --arg context "${flm_r_context[flm_i]}" \
+    --arg attributed_actor "${flm_r_attributed_actor[flm_i]}" --arg outcome "$flm_r_outcome" --arg reason "$flm_r_reason" \
+    '{comment_index:$i,author:$who,line:$line,pin:$pin,context:$context,attributed_actor:$attributed_actor,outcome:$outcome,reason:$reason}')$'\n'
+  if [ "$flm_r_outcome" = AMBIGUOUS ]; then
+    flm_retraction_ambiguous="$flm_r_reason"; flm_retraction_idx="$flm_i"; flm_retraction_line="${flm_r_line[flm_i]}"
+  elif [ "$flm_r_outcome" = WITHDRAWN ]; then
+    rev_withdrawn_idx="$flm_i"; rev_withdrawn_who="${flm_who[flm_i]}"; rev_withdrawn_at="${flm_at[flm_i]}"; rev_withdrawn_line="${flm_r_line[flm_i]}"
+  fi
+done
+if [ -n "$flm_retraction_ambiguous" ]; then
+  rev_state=AMBIGUOUS; rev_cleared=false
+  rev_amb_idx="$flm_retraction_idx"; rev_amb_who="${flm_who[flm_retraction_idx]}"; rev_amb_line="$flm_retraction_line"
+  raw_verdict="retraction target unresolved"
+  rev_disagree="$flm_retraction_ambiguous"
+elif [ -n "$rev_withdrawn_idx" ]; then
+  rev_state=WITHDRAWN; rev_cleared=false
+  rev_disagree="review comment #$rev_withdrawn_idx by $rev_withdrawn_who at $rev_withdrawn_at WITHDREW the operative verdict in comment #$rev_idx ($rev_verdict for $rev_sha); this is a revocation, not a competing verdict"
+fi
+flm_retraction_json=$(jq -sc '.' <<<"$flm_retraction_records" 2>/dev/null || echo '[]')
+
+# ---------- reviewer independence of the OPERATIVE verdict (fleet-ry7m) ----------
+# The operative verdict's provenance is computed and surfaced even when it clears: 'a PASS from the
+# author' must be VISIBLE, never indistinguishable from a review. Classification:
+#   other-lane      the verdict comment's actor differs from the branch author (reviewer lanes, coord,
+#                   paul); a positive verdict also needs a cross-family pair - actor identity alone cannot clear.
+#   cross-family    same lane (a transcribed subagent review), the comment names the reviewer's model,
+#                   and that model's family differs from the author's (named in the comment, or read
+#                   from ~/.fleet/lanes/<lane>.model).
+#   same-family     both model families resolved and matched - cannot clear.
+#   unresolved-family  both models named but at least one family cannot be resolved - cannot clear.
+#   self-certified  same lane and NO reviewer model named at all - cannot clear. This is the fleet-1n0z
+#                   shape: six VERDICT: PASS comments authored by the branch author's own lane.
+#   incomplete-provenance  same lane, reviewer model named, but the AUTHOR's model is not determinable
+#                   (not cued in the comment, no ~/.fleet/lanes/<lane>.model) - cannot clear. Absence of
+#                   provenance is a FAILURE, not an absence of failure (coord, fleet-ry7m amendment): a
+#                   reviewer that cannot be compared to the author is strictly weaker evidence than an
+#                   explicitly same-family reviewer, so it must not clear under a friendlier label.
+#   unprovenanced   no comparable reviewer/implementer family pair (even from a different actor)
+#                   - cannot clear: provenance is mandatory (fleet-4fru9, fleet-idjsf).
+#   unknown         initial classification when the branch author is unresolved; for a positive verdict,
+#                   a named cross-family pair is checked below, otherwise this becomes unprovenanced.
+# A determinable SAME family refuses even when the actor differs (cross-family is the fleet's rule for
+# every review, not only same-lane transcriptions).
+rev_independence="unknown"; rev_reviewer_model=""; rev_author_model=""; rev_unattributed=""; rev_block=""
+if [ -n "$rev_verdict" ] && [ -n "$rev_idx" ]; then
+  rev_reviewer_model=${flm_reviewer_model[rev_idx]-}; rev_author_model=${flm_author_model[rev_idx]-}
+  rev_unattributed=${flm_unattributed[rev_idx]-}
+  # THE LANE RECORD IS A FALLBACK FOR A COMMENT THAT NAMED NO AUTHOR, NEVER A REPAIR FOR ONE THAT NAMED A
+  # TOKEN WE COULD NOT PLACE (fleet-dna8y). Filling the slot from ~/.fleet/lanes/<lane>.model after dropping
+  # a token compares the reviewer against a model the COMMENT never named, and the caller then reports a
+  # same-family verdict nobody wrote. When a token could not be attributed, the absence is the finding: the
+  # classification falls through to incomplete-provenance, which cannot clear and says so.
+  if [ -z "$rev_author_model" ] && [ -n "$src_who" ] && [ -z "${rev_unattributed// /}" ]; then
+    _lane=${src_who#"${FLEET_VM:-fleet-manager}-"}
+    if [ "$_lane" != "$src_who" ] && [ -f "$HOME/.fleet/lanes/$_lane.model" ]; then
+      rev_author_model=$(tr -d '[:space:]' < "$HOME/.fleet/lanes/$_lane.model" 2>/dev/null || true)
+    fi
+  fi
+  _fam=""
+  if [ -n "$rev_reviewer_model" ] && [ -n "$rev_author_model" ]; then
+    if ! fleet_verdict_family_known "$rev_reviewer_model" || ! fleet_verdict_family_known "$rev_author_model"; then
+      _fam="unresolved"
+    elif fleet_verdict_same_family "$rev_reviewer_model" "$rev_author_model"; then
+      _fam="same"
+    else
+      _fam="cross"
+    fi
+  fi
+  if [ -n "$src_who" ] && [ "$rev_who" != "$src_who" ]; then
+    if [ "$_fam" = "same" ]; then
+      rev_independence="same-family"
+    else
+      rev_independence="other-lane"
+    fi
+  elif [ -n "$src_who" ]; then
+    if [ -z "$rev_reviewer_model" ]; then
+      rev_independence="self-certified"
+    elif [ -z "$rev_author_model" ]; then
+      rev_independence="incomplete-provenance"
+    elif [ "$_fam" = "cross" ]; then
+      rev_independence="cross-family"
+    else
+      rev_independence="same-family"
+    fi
+  elif [ "$_fam" = "same" ]; then
+    rev_independence="same-family"
+  fi
+  # The helper's conservative "same" decision includes unresolved families; do not publish that as a match.
+  [ "$_fam" != unresolved ] || rev_independence="unresolved-family"
+  # fleet-4fru9 / fleet-idjsf: actor identity alone is not family provenance. Keep the existing
+  # refusal diagnostics, but never clear unknown or other-lane without an actual family comparison.
+  if [ "$rev_cleared" = true ] && { [ "$rev_independence" = unknown ] || [ "$rev_independence" = other-lane ]; }; then
+    if [ "$_fam" = cross ]; then
+      [ "$rev_independence" = unknown ] && rev_independence="cross-family"
+    else
+      rev_independence="unprovenanced"
+    fi
+  fi
+  # The gate: independence the fleet's own rule forbids cannot clear, whatever the verdict word says.
+  if [ "$rev_cleared" = true ]; then
+    case "$rev_independence" in
+      unprovenanced)
+        rev_cleared=false
+        rev_block="independence: unprovenanced (reviewer model: ${rev_reviewer_model:-none named}; author model: ${rev_author_model:-none named}) — provenance is MANDATORY: write VERDICT: PASS (reviewer <model> vs implementer <model>), or the documented arrow form (author -> reviewer), so the model families can be compared (fleet-4fru9, fleet-idjsf)"
+        ;;
+      self-certified)
+        rev_cleared=false
+        rev_block="independence: self-certified (reviewer model: none named; author model: ${rev_author_model:-unknown}) — a verdict posted by the branch author's lane must NAME its reviewer's model, and that reviewer's family must differ from the author's (fleet-ry7m)"
+        ;;
+      incomplete-provenance)
+        rev_cleared=false
+        rev_block="independence: incomplete-provenance (reviewer model: $rev_reviewer_model; author model: not determinable - not named on the verdict, and no ~/.fleet/lanes lane record)$([ -z "${rev_unattributed// /}" ] || printf '; COULD NOT ATTRIBUTE:%s' "$rev_unattributed") — name the implementer's model on the verdict, or write the cross-family pair in the documented arrow form (author -> reviewer), so the reviewer's family can be compared (fleet-ry7m, fleet-dna8y)"
+        ;;
+      same-family)
+        rev_cleared=false
+        rev_block="independence: same-family (reviewer model: $rev_reviewer_model; author model: $rev_author_model) — the fleet's rule is a different model family reviews every change, so this review cannot clear it (fleet-ry7m)"
+        ;;
+      unresolved-family)
+        rev_cleared=false
+        rev_block="independence: unresolved-family (reviewer model: $rev_reviewer_model; author model: $rev_author_model) — the model families cannot be compared, so this review cannot clear it"
+        if ! fleet_verdict_family_known "$rev_reviewer_model"; then
+          rev_block="$rev_block; reviewer model $rev_reviewer_model: family could not be resolved"
+        fi
+        if ! fleet_verdict_family_known "$rev_author_model"; then
+          rev_block="$rev_block; author model $rev_author_model: family could not be resolved"
+        fi
+        ;;
+    esac
+  fi
+fi
+
+if [ "$rev_state" = "CURRENT" ]; then
+  if [ "$rev_cleared" = true ]; then
+    if [ "$rev_delta_identical" = true ]; then
+      rev_line="PASS (verdict: $rev_verdict) for commit $rev_sha (rebased: delta identical to tip $tip) by $rev_who at $rev_at [reviewer ${rev_reviewer_model:-?}; independence: $rev_independence]"
+    else
+      rev_line="PASS (verdict: $rev_verdict) for commit ${rev_sha:-$tip} by $rev_who at $rev_at [reviewer ${rev_reviewer_model:-?}; independence: $rev_independence]"
+    fi
+  elif [ -n "$rev_block" ]; then
+    rev_line="NOT CLEARED: verdict was $rev_verdict by $rev_who at $rev_at, but $rev_block"
+  else
+    rev_line="FAIL: verdict was $rev_verdict for commit ${rev_sha:-$tip} by $rev_who at $rev_at — NOT CLEARED"
+  fi
+elif [ "$rev_state" = "STALE" ]; then
+  rev_line="STALE: review covered $rev_sha, but origin/$BRANCH moved to $tip (+$rev_unreviewed commit(s) unreviewed) — NOT CLEARED"
+elif [ "$rev_state" = "DIVERGED" ]; then
+  rev_line="DIVERGED: review covered $rev_sha, but origin/$BRANCH tip is $tip (not in history) — NOT CLEARED"
+elif [ "$rev_state" = "UNRESOLVED" ]; then
+  rev_line="UNRESOLVED: reviewed commit $rev_sha cannot be resolved on origin/$BRANCH — NOT CLEARED"
+elif [ "$rev_state" = "UNPINNED" ]; then
+  rev_line="UNPINNED: review verdict was $rev_verdict but named no commit SHA on origin/$BRANCH — NOT CLEARED"
+elif [ "$rev_state" = "OTHER-BRANCH" ]; then
+  rev_line="OTHER-BRANCH: the newest verdict on $BEAD (comment #$rev_idx by $rev_who at $rev_at) names branch ${rev_branch:-?}, not origin/$BRANCH — NOT CLEARED"
+elif [ "$rev_state" = "AMBIGUOUS" ]; then
+  if [ -n "$flm_retraction_ambiguous" ]; then
+    rev_line="AMBIGUOUS: $flm_retraction_ambiguous — NOT CLEARED"
+  else
+    rev_line="AMBIGUOUS: review verdict line '${raw_verdict}' is unrecognized or conflicting (accepted: ${FLEET_VERDICT_POSITIVE_WORDS}|${FLEET_VERDICT_NEGATIVE_WORDS}) — NOT CLEARED"
+  fi
+elif [ "$rev_state" = "WITHDRAWN" ]; then
+  rev_line="WITHDRAWN: reviewer $rev_withdrawn_who withdrew comment #$rev_idx ($rev_verdict for commit $rev_sha) in comment #$rev_withdrawn_idx at $rev_withdrawn_at — NOT CLEARED"
+elif [ "$rev_state" = "FAIL" ]; then
+  rev_line="FAIL: verdict was $rev_verdict for commit ${rev_sha:-$tip} by $rev_who at $rev_at — NOT CLEARED"
+else
+  rev_line="NONE: no review verdict found on bead $BEAD"
+fi
+
+# Invalidate clearance if review is STALE, DIVERGED, UNRESOLVED, UNPINNED, AMBIGUOUS, or FAIL (fleet-qv84, fleet-nxko, fleet-60zh)
+all_cleared=$(jq -r '.[0].labels // [] | .[]' <<<"$bj" 2>/dev/null | grep -E '^cleared:' | cut -d: -f2 || true)
+cleared_label_sha=""
+for c in $all_cleared; do
+  if [ -n "$rev_sha" ] && { [[ "$rev_sha" =~ ^$c ]] || [[ "$c" =~ ^$rev_sha ]]; }; then
+    cleared_label_sha="$c"
+    break
+  fi
+  cleared_label_sha="$c"
+done
+if [ "$JSON" = 0 ] && [ -z "$GATE_SHA" ] && [ "${ALLOW_STALE:-0}" = 0 ]; then
+  has_mq=0
+  if jq -e '.[0].labels // [] | index("merge-queue")' <<<"$bj" >/dev/null 2>&1; then
+    has_mq=1
+  fi
+  rm_labels=()
+  [ "$has_mq" = 1 ] && rm_labels+=(--remove-label merge-queue)
+  for cl in $(jq -r '.[0].labels // [] | .[]' <<<"$bj" 2>/dev/null | grep -E '^cleared:' || true); do
+    rm_labels+=(--remove-label "$cl")
+  done
+
+  if [ "$rev_state" = "STALE" ] || [ "$rev_state" = "DIVERGED" ]; then
+    if [ ${#rm_labels[@]} -gt 0 ]; then
+      bdf update "$BEAD" "${rm_labels[@]}" >/dev/null 2>&1 || true
+      bdf comments add "$BEAD" "merge-queue clearance invalidated: branch tip $tip moved after review for $rev_sha (+$rev_unreviewed unreviewed commit(s)). Re-review required." >/dev/null 2>&1 || true
+    fi
+    echo "fleet-land-message: REFUSING: origin/$BRANCH tip $tip moved after review for $rev_sha (+$rev_unreviewed unreviewed commit(s)). Clearance invalidated$([ "$has_mq" = 1 ] && echo " and merge-queue label removed from $BEAD")." >&2
+    exit 1
+  elif [ "$rev_state" = "UNRESOLVED" ]; then
+    if [ ${#rm_labels[@]} -gt 0 ]; then
+      bdf update "$BEAD" "${rm_labels[@]}" >/dev/null 2>&1 || true
+      bdf comments add "$BEAD" "merge-queue clearance rejected: reviewed commit $rev_sha cannot be resolved on origin/$BRANCH. Valid commit-pinned review required." >/dev/null 2>&1 || true
+    fi
+    echo "fleet-land-message: REFUSING: reviewed commit $rev_sha cannot be resolved on origin/$BRANCH.$([ "$has_mq" = 1 ] && echo " merge-queue label removed from $BEAD.")" >&2
+    exit 1
+  elif [ "$rev_state" = "UNPINNED" ]; then
+    if [ ${#rm_labels[@]} -gt 0 ]; then
+      bdf update "$BEAD" "${rm_labels[@]}" >/dev/null 2>&1 || true
+      bdf comments add "$BEAD" "merge-queue clearance rejected: review verdict was $rev_verdict but named no commit SHA on origin/$BRANCH. Commit-pinned review required." >/dev/null 2>&1 || true
+    fi
+    echo "fleet-land-message: REFUSING: review verdict was $rev_verdict but named no commit SHA on origin/$BRANCH.$([ "$has_mq" = 1 ] && echo " merge-queue label removed from $BEAD.")" >&2
+    exit 1
+  elif [ "$rev_state" = "OTHER-BRANCH" ]; then
+    # No state is touched, deliberately: this branch was never reviewed, the verdicts on the bead are about a
+    # SIBLING branch sharing it, and that is the sequence this prevents - one bead, two branches, and the
+    # sibling's verdict turning this branch's real clearance into DIVERGED. Nothing to invalidate, nothing to strip.
+    echo "fleet-land-message: REFUSING: the verdicts on $BEAD name branch ${rev_branch:-?}, not origin/$BRANCH (newest: comment #$rev_idx by $rev_who at $rev_at). No verdict for this branch. No state changed." >&2
+    exit 1
+  elif [ "$rev_state" = "WITHDRAWN" ]; then
+    # The old cleared label is not a verdict. A reviewer withdrawing its own
+    # operative PASS removes that label and the queue entry; it is a hold,
+    # NOT a competing FAIL or an unparseable verdict.
+    if [ ${#rm_labels[@]} -gt 0 ]; then
+      bdf update "$BEAD" "${rm_labels[@]}" --add-label review-hold >/dev/null 2>&1 || true
+      bdf comments add "$BEAD" "merge-queue clearance withdrawn by $rev_withdrawn_who in comment #$rev_withdrawn_idx (earlier review #$rev_idx for $rev_sha); fresh independent review required." >/dev/null 2>&1 || true
+    fi
+    echo "fleet-land-message: REFUSING: reviewer $rev_withdrawn_who WITHDREW its $rev_verdict for $rev_sha in comment #$rev_withdrawn_idx. No live clearance.$([ "$has_mq" = 1 ] && echo " merge-queue label removed from $BEAD.")" >&2
+    exit 1
+  elif [ "$rev_state" = "AMBIGUOUS" ]; then
+    # An unresolved retraction is not a withdrawal: preserve queue and labels,
+    # but name its pin and the exact operative verdict it might revoke.
+    if [ -n "$flm_retraction_ambiguous" ]; then
+      echo "fleet-land-message: REFUSING: AMBIGUOUS retraction: $flm_retraction_ambiguous. Merge-queue label preserved - no state changed." >&2
+    else
+      _amb_source=""; [ -z "$rev_amb_idx" ] || _amb_source=" comment #$rev_amb_idx by $rev_amb_who: ${rev_amb_line:0:110}."
+      echo "fleet-land-message: REFUSING: review verdict '${raw_verdict}' is ambiguous (accepted: ${FLEET_VERDICT_POSITIVE_WORDS}|${FLEET_VERDICT_NEGATIVE_WORDS}).${_amb_source} Merge-queue label preserved - no state changed." >&2
+    fi
+    exit 1
+  elif [ "$rev_state" = "NONE" ]; then
+    # UNPARSEABLE IS NOT A DECISION (fleet-fudl). When the tool cannot find a verdict, the only safe action is
+    # to do NOTHING and say so: refuse to land, and leave the merge-queue label exactly as it was. Removing it
+    # made a regex miss indistinguishable from a human deciding the work was not ready - and the bead's own
+    # record did not explain it. A tool that renders a landing message must never mutate queue state it could
+    # not read. The label is what the merger and the dashboard read; a refusal is enough.
+    # A shape-matching, non-placeholder verdict is in REV_CAND and gets a state other than NONE;
+    # excluded prose and placeholders are not near misses. A second SEEN arm here cannot fire.
+    _q=""; [ "$has_mq" = 1 ] || _q=" Clearance not satisfied (bead was not queued)."
+    if [ "$READ_FAILED" -ne 0 ]; then
+      echo "fleet-land-message: REFUSING: could not read comments for bead $BEAD (bd comments exited $READ_FAILED). THIS IS A READ FAILURE, not evidence that the verdict is absent.${_q} Merge-queue label left as it was." >&2
+    else
+      echo "fleet-land-message: REFUSING: no review verdict found on bead $BEAD. NO verdict-shaped candidate found - this is ABSENT, not unparseable.${_q} (accepted: ${FLEET_VERDICT_POSITIVE_WORDS}|${FLEET_VERDICT_NEGATIVE_WORDS})." >&2
+    fi
+    [ "$has_mq" = 1 ] && echo "fleet-land-message: merge-queue label left as it was - no state changed." >&2
+    exit 1
+  elif [ "$rev_cleared" = false ]; then
+    if [ -n "$rev_block" ]; then
+      # A PROVENANCE REFUSAL IS NOT EVIDENCE ABOUT THE ARTIFACT (fleet-dna8y). Here the verdict is POSITIVE:
+      # what cannot clear is the reviewer's independence, which is a statement about the VERDICT COMMENT, not
+      # about the code. So the bead's state is left exactly as it was - the same choice the AMBIGUOUS and NONE
+      # arms make - and the tool says what would fix the comment. This arm used to de-queue the bead and write
+      # review-failed, which recorded an independence failure that had not happened and dropped the item out of
+      # the queue, where the coordinator, the dashboard and the review sweep all read it: an instrument that
+      # writes its own mistaken finding into the ledger is worse than one that does nothing, because the
+      # mistake is then indistinguishable from the truth to every later reader. A NEGATIVE verdict still
+      # de-queues below - that IS a judgement about the artifact, and it is the path roles/reviewer.md defines.
+      echo "fleet-land-message: REFUSING: review verdict was $rev_verdict for commit ${rev_sha:-$tip}, but $rev_block" >&2
+      [ "$has_mq" = 1 ] && echo "fleet-land-message: merge-queue label left as it was, and review-failed NOT written - nothing about the artifact has been judged (fleet-dna8y)." >&2
+      [ -n "${rev_unattributed// /}" ] && echo "fleet-land-message: could not attribute:${rev_unattributed} - restate the verdict naming both models, e.g. (author: <provider/id> -> reviewer: <provider/id>)." >&2
+      exit 1
+    fi
+    if [ ${#rm_labels[@]} -gt 0 ]; then
+      bdf update "$BEAD" "${rm_labels[@]}" --add-label review-failed >/dev/null 2>&1 || true
+      bdf comments add "$BEAD" "merge-queue clearance rejected: review verdict was $rev_verdict for commit ${rev_sha:-$tip}.${rev_block:+ $rev_block} Fix and re-review required." >/dev/null 2>&1 || true
+    fi
+    echo "fleet-land-message: REFUSING: review verdict was $rev_verdict for commit ${rev_sha:-$tip}.${rev_block:+ $rev_block}$([ "$has_mq" = 1 ] && echo " merge-queue label removed from $BEAD.")" >&2
+    exit 1
+  fi
+fi
+
+# --gate amends an existing merge commit and --allow-stale previews old tips;
+# neither can override a reviewer's explicit revocation. JSON is diagnostic.
+if [ "$JSON" = 0 ] && [ -n "$flm_retraction_ambiguous" ]; then
+  echo "fleet-land-message: REFUSING: AMBIGUOUS retraction on --gate/--allow-stale: $flm_retraction_ambiguous. No state changed." >&2
+  exit 1
+fi
+if [ "$JSON" = 0 ] && [ "$rev_state" = WITHDRAWN ]; then
+  echo "fleet-land-message: REFUSING: reviewer $rev_withdrawn_who WITHDREW its $rev_verdict for $rev_sha in comment #$rev_withdrawn_idx. No live clearance." >&2
+  exit 1
+fi
+
+# ---------- gate ----------
+# Only ever reads the cache: a landing message must not cost a 25-45 minute gate run.
+gatestate=NONE; gatesha=""; gatetree=""; gateran=""; gatetook=""; gatelog=""; gatemore=""; gate_identity=""
+
+commit_has_tree() {
+  local target_commit="$1" wanted_tree="$2" c p2
+  [ -n "$wanted_tree" ] || return 1
+  # Check parent 2 first (merged branch tip in a merge commit)
+  p2=$(git rev-parse --verify -q "${target_commit}^2" 2>/dev/null || echo "")
+  if [ -n "$p2" ] && [ "$(git rev-parse --verify -q "${p2}^{tree}" 2>/dev/null)" = "$wanted_tree" ]; then
+    echo "$p2"
+    return 0
+  fi
+  # Check commits merged into target_commit from the branch (starting from p2, not the merge commit itself)
+  if git rev-parse --verify -q "${target_commit}^1" >/dev/null 2>&1 && [ -n "$p2" ]; then
+    for c in $(git rev-list "$p2" --not "${target_commit}^1" 2>/dev/null); do
+      if [ "$(git rev-parse --verify -q "${c}^{tree}" 2>/dev/null)" = "$wanted_tree" ]; then
+        echo "$c"
+        return 0
+      fi
+    done
+  fi
+  # Fallback for non-merge commits (fast-forward where target_commit is the landed branch tip):
+  # Must only inspect target_commit itself, never historical ancestors on main (fleet-19jh review P1).
+  if ! git rev-parse --verify -q "${target_commit}^2" >/dev/null 2>&1; then
+    if [ "$(git rev-parse --verify -q "${target_commit}^{tree}" 2>/dev/null)" = "$wanted_tree" ]; then
+      echo "$target_commit"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Target commit & tree being landed (fleet-agl1, fleet-qscw, fleet-4leo, fleet-hubpatch/agents-19jh):
+# If --gate <sha> is given, key off that commit sha and its tree.
+# Otherwise, determine the tree actually being landed:
+# - If HEAD has merged the branch (ancestor check), the landing target is HEAD.
+# - Otherwise, the landing target is the branch tip.
+target_tree=""
+if [ -n "$GATE_SHA" ]; then
+  gate_commit=$(git rev-parse --verify -q "${GATE_SHA}^{commit}" 2>/dev/null || echo "")
+  if [ -z "$gate_commit" ]; then
+    echo "fleet-land-message: REFUSING: --gate $GATE_SHA is not a commit in $repo" >&2
+    exit 1
+  fi
+  # Verify that the branch can be resolved in this repository (fleet-u7ft).
+  if [ -z "$target_ref" ]; then
+    echo "fleet-land-message: REFUSING: cannot resolve branch $BRANCH in $repo" >&2
+    exit 1
+  fi
+  # Verify that the commit actually contains the branch being landed (fleet-qscw, fleet-4leo, fleet-hubpatch/agents-19jh).
+  # Direct ref ancestry is accepted; if the branch was rebased without changing the tree (no-op rebase),
+  # verify that the merged commit contains an ancestor whose tree matches the branch tip tree.
+  target_ref_tree=$(git rev-parse --verify -q "${target_ref}^{tree}" 2>/dev/null || echo "")
+  matched_c=""
+  if git merge-base --is-ancestor "$target_ref" "$gate_commit" 2>/dev/null; then
+    gate_identity="commit ref $target_ref (ancestor of $gate_commit)"
+  elif [ -n "$target_ref_tree" ] && matched_c=$(commit_has_tree "$gate_commit" "$target_ref_tree"); then
+    gate_identity="tree identity: $target_ref_tree (rebased: tree unchanged, matches merged commit ${matched_c:0:7})"
+  else
+    echo "fleet-land-message: REFUSING: --gate $GATE_SHA does not contain $BRANCH ($target_ref)" >&2
+    exit 1
+  fi
+  target_tree=$(git rev-parse --verify -q "${gate_commit}^{tree}" 2>/dev/null || echo "")
+  if [ -z "$target_tree" ]; then
+    echo "fleet-land-message: cannot resolve --gate $GATE_SHA tree in $repo" >&2
+    exit 2
+  fi
+  head_tree=$(git rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null || echo "")
+  if [ -z "$head_tree" ]; then
+    echo "fleet-land-message: REFUSING: cannot resolve HEAD tree in $repo" >&2
+    exit 1
+  fi
+  if [ "$target_tree" != "$head_tree" ]; then
+    echo "fleet-land-message: REFUSING: --gate $GATE_SHA tree ($target_tree) does not match landing HEAD tree ($head_tree)" >&2
+    exit 1
+  fi
+  gate_identity="$gate_identity; tree $target_tree matches landing HEAD tree $head_tree"
+  gatesha=$(git rev-parse --short "$gate_commit" 2>/dev/null || echo "$GATE_SHA")
+elif [ -n "$target_ref" ] && git merge-base --is-ancestor "$target_ref" HEAD 2>/dev/null; then
+  # HEAD has merged the branch: the tree being landed is HEAD's tree
+  gatesha=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+  target_tree=$(git rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null || echo "")
+  gate_identity="commit ref $target_ref (ancestor of HEAD; tree $target_tree)"
+else
+  # The branch is not merged into HEAD yet (pre-merge message creation or outside merge worktree).
+  # The merged tree does not exist yet: never quote a branch-tip verdict as the merged-tree verdict (fleet-agl1).
+  gatesha=""
+  target_tree=""
+fi
+
+read_gate() {  # <full|fast>
+  local kind=$1 j
+  [ -n "$target_tree" ] || return 0
+  if [ "$kind" = fast ]; then
+    j=$(timeout 60 fleet-check --fast --status "$target_tree" --repo "$repo" 2>/dev/null || true)
+  else
+    j=$(timeout 60 fleet-check --status "$target_tree" --repo "$repo" 2>/dev/null || true)
+  fi
+  [ -n "$j" ] || return 0
+  local st; st=$(jq -r '.state // "NONE"' <<<"$j" 2>/dev/null || echo "NONE")
+  # fleet-opl3's rule, and it stays THE LITERAL LINE IT HAS ALWAYS BEEN: tests/fleet-gate-check.test.sh 22h pins
+  # THIS SOURCE (not a copy of the rule) as the merger's contract that an UNKNOWN record is not a gate. The
+  # first version of this change folded the states into one `case`, which preserved the behaviour exactly and
+  # still turned 22h red - the pin is on the text. A behaviour-preserving refactor is not a reason to move
+  # someone else's pin, so the pin stays and the new states are added beside it.
+  [ "$st" = NONE ] || [ "$st" = UNKNOWN ] && return 0
+  # fleet-1n2q3: a killed run now LEAVES a record as INTERRUPTED (it used to be deleted, so a merger saw "no
+  # cached verdict" and could not tell that from "no run"), and INCONCLUSIVE is the same shape for a run that
+  # could not be judged. Neither is a VERDICT, so neither is quotable as a gate for the tree being landed; the
+  # record stays on disk for `fleet-check --status` and for a human. (STALE is deliberately NOT in this list: a
+  # STALE record IS a verdict, just one produced for a different tree, so it is worth naming to the merger.)
+  case "$st" in INTERRUPTED|INCONCLUSIVE) return 0 ;; esac
+  local rec_tree; rec_tree=$(jq -r '.tree // empty' <<<"$j")
+  # Record MUST match the exact tree being landed (fleet-agl1, fleet-qscw).
+  if [ -z "$rec_tree" ] || [ "$rec_tree" != "$target_tree" ]; then
+    return 0
+  fi
+  # fleet-596p: a PASS is only quotable WITH its coverage. An indeterminate aggregate (or a
+  # coverage that could not be determined) means the gate ran and demonstrated nothing, and the
+  # record says so - but state alone does not, so a reader taking state in isolation re-states a
+  # bare PASS into the landing message. Qualify it here, where it would otherwise travel clean.
+  local cov_verified cov_indet cov_word
+  # fleet-596p: the gate writes .verified beside .state. Consult THAT first and fall back to
+  # the coverage object only for records written before the field existed - so this keeps
+  # working on older records without depending on a rendered word where the field is present.
+  cov_verified=$(jq -r 'if has("coverage_verified") then (.coverage_verified|tostring) else "absent" end' <<<"$j" 2>/dev/null || echo absent)
+  cov_indet=$(jq -r '.coverage.indeterminate // false' <<<"$j" 2>/dev/null || echo false)
+  cov_word=$(jq -r '.coverage.coverage // empty' <<<"$j" 2>/dev/null || true)
+  if [ "$st" = PASS ] && { [ "$cov_verified" = "false" ] || [ "$cov_indet" = "true" ] || [ "$cov_word" = "UNKNOWN" ]; }; then
+    gatestate="$st ($kind gate, COVERAGE UNKNOWN - nothing demonstrated to run)"
+  else
+    gatestate="$st ($kind gate)"
+  fi
+  gatetree="$target_tree"
+  gateran=$(jq -r '.lane // empty' <<<"$j")
+  gatetook=$(jq -r '.secs // empty' <<<"$j")
+  gatelog=$(jq -r '.log // empty' <<<"$j")
+  gatemore=$(jq -r '.at // empty' <<<"$j")
+  local rec_sha; rec_sha=$(jq -r '.sha // empty' <<<"$j")
+  gatesha="${gatesha:-$rec_sha}"
+}
+read_gate full
+[ "$gatestate" = NONE ] && read_gate fast
+
+# ---------- beads spun out of the review ----------
+spun=""
+for b in "$BEAD" "${EXTRA[@]}"; do
+  timeout "${FLEET_LAND_READ_BOUND:-120}" bd dep list "$b" --direction=up --json 2>/dev/null \
+    | jq -r '.[]? | "\(.id // .issue_id // "")"' 2>/dev/null | awk 'NF' | while read -r id; do
+        t=$(jq -r --arg id "$id" '.[0] | select(.id==$id) | .title // ""' <<<"$(bead_json "$id")" 2>/dev/null | tr '[\000-\037\177]' ' ' | tr -s ' ' | head -c 180)
+        p=$(jq -r --arg id "$id" '.[0] | select(.id==$id) | .priority // ""' <<<"$(bead_json "$id")" 2>/dev/null)
+        [ -n "$t" ] && echo "$id P$p ${t:0:90}"
+      done | sort -u
+done > /tmp/.fleet-land-spun.$$ 2>/dev/null || true
+spun=$(cat /tmp/.fleet-land-spun.$$ 2>/dev/null || true); rm -f /tmp/.fleet-land-spun.$$
+
+# ---------- emit ----------
+# Subject: `Merge <branch> (<bead>): <what>` when the author wrote a summary, else the bead title. Truncated at
+# a WORD boundary - a subject that stops mid-word (".../worktrees/fleet-ro") reads as a bug.
+if [ -n "$what" ] && [ "$hand_has_what" = 1 ]; then
+  lead=$(printf '%s' "${what%%$'\n'*}" | tr -s ' ')
+else
+  lead=$(printf '%s' "$title" | tr -s ' ')
+fi
+lead=$(printf '%s' "$lead" | tr -d '`' | sed 's/[[:space:]]*$//')
+ids=$BEAD; [ -n "${EXTRA[*]:-}" ] && ids="$BEAD, ${EXTRA[*]}"
+prefix="Merge $BRANCH ($ids): "
+max=$(( 88 - ${#prefix} )); [ "$max" -lt 24 ] && max=24
+if [ "${#lead}" -gt "$max" ]; then lead="$(printf '%s' "$lead" | cut -c1-"$max" | sed 's/ [^ ]*$//')..."; fi
+subj="$prefix$lead"
+
+mentions_cnt=0
+[ -n "$MENTION_NOBLOCK" ] && mentions_cnt=$(grep -c . <<<"$MENTION_NOBLOCK" 2>/dev/null || echo 0)
+
+if [ "$JSON" = 1 ]; then
+  jq -nc --arg subject "$subj" --arg bead "$BEAD" --arg title "$title" --arg what "$what" --arg why "$why" \
+    --arg effect "$eff" --arg gate_state "$gatestate" --arg gate_sha "$gatesha" --arg gate_lane "$gateran" \
+    --arg gate_secs "$gatetook" --arg gate_at "$gatemore" --arg gate_log "$gatelog" --arg gate_tree "$gatetree" --arg delta "$stat" \
+    --argjson commits "${ncommits:-0}" --arg relnotes "$relnotes" --arg spun "$spun" \
+    --arg src_idx "${src_idx:-}" --arg src_who "${src_who:-}" --arg src_at "${src_at:-}" \
+    --arg rejected "$rejected" --argjson mentions "$mentions_cnt" \
+    --arg prompt_budget "$budget" \
+    --arg rev_state "$rev_state" --arg rev_verdict "$rev_verdict" --arg rev_sha "${rev_sha:-}" \
+    --arg rev_who "${rev_who:-}" --arg rev_at "${rev_at:-}" --argjson rev_unreviewed "${rev_unreviewed:-0}" \
+    --argjson rev_cleared "$rev_cleared" --arg rev_tip "$tip" \
+    --argjson rev_delta_identical "${rev_delta_identical:-false}" \
+    --arg rev_run_id "${rev_run_id:-}" \
+    --arg cleared_sha "${cleared_label_sha:-}" \
+    --arg rev_independence "${rev_independence:-unknown}" --arg rev_reviewer_model "${rev_reviewer_model:-}" \
+    --arg rev_author_model "${rev_author_model:-}" --arg branch_author "${src_who:-}" \
+    --arg newer_not_used "${flm_newer_passed:-}" --arg disagreement "${rev_disagree:-}" --arg rev_named_branch "${rev_branch:-}" \
+    --argjson retractions "${flm_retraction_json:-[]}" \
+    --arg withdrawn_idx "${rev_withdrawn_idx:-}" --arg withdrawn_who "${rev_withdrawn_who:-}" --arg withdrawn_at "${rev_withdrawn_at:-}" --arg withdrawn_line "${rev_withdrawn_line:-}" \
+    --argjson rev_author_ignored "${rev_author_ignored:-0}" --arg rev_author_ignored_shas "${rev_author_ignored_shas:-}" \
+    --arg gate_identity "${gate_identity:-}" \
+    '{subject:$subject,bead:$bead,title:$title,what:$what,why:$why,effect:$effect,
+      summary:{comment_index:($src_idx|if .=="" then null else tonumber end),author:$src_who,at:$src_at,
+               rejected_blocks:$rejected,mentions_without_a_block:$mentions},
+      review:{state:$rev_state,verdict:$rev_verdict,reviewed_sha:$rev_sha,tip_sha:$rev_tip,
+              unreviewed_commits:$rev_unreviewed,author:$rev_who,at:$rev_at,cleared:$rev_cleared,
+              delta_identical:$rev_delta_identical,run_id:$rev_run_id,cleared_sha:$cleared_sha,
+              branch_author:$branch_author,independence:$rev_independence,
+              reviewer_model:$rev_reviewer_model,author_model:$rev_author_model,
+              author_lane_verdicts_ignored:$rev_author_ignored,author_lane_verdict_shas:$rev_author_ignored_shas,
+              newer_not_used:$newer_not_used,disagreement:$disagreement,named_branch:$rev_named_branch,
+              retractions:$retractions,
+              withdrawal:(if $withdrawn_idx == "" then null else {comment_index:($withdrawn_idx|tonumber),author:$withdrawn_who,at:$withdrawn_at,line:$withdrawn_line} end)},
+      gate:{state:$gate_state,sha:$gate_sha,tree:$gate_tree,lane:$gate_lane,secs:$gate_secs,at:$gate_at,log:$gate_log,identity:$gate_identity},
+      prompt_budget:$prompt_budget,
+      delta:$delta,commits:$commits,release_notes:$relnotes,spun_out:$spun}'
+  exit 0
+fi
+
+printf '%s\n\n' "$subj"
+printf 'BEAD\n%s - %s\n' "$BEAD" "${title:0:180}"
+printf 'BRANCH %s (tip %s, %s commit(s), %s)\n' "$BRANCH" "$tip" "${ncommits:-?}" "${stat:-delta unknown}"
+if [ -n "$src_idx" ]; then
+  printf 'SUMMARY from comment #%s by %s at %s\n' "$src_idx" "$src_who" "$src_at"
+  [ -n "$rejected" ] && printf '        (other LAND-SUMMARY block(s) NOT used: %s)\n' "${rejected%\; }"
+elif [ -n "$MENTION_NOBLOCK" ]; then
+  printf 'SUMMARY not found: %s comment(s) mention LAND-SUMMARY but none contains a block\n' "$(grep -c . <<<"$MENTION_NOBLOCK")"
+  printf '        (a block is a line that IS LAND-SUMMARY plus WHAT:/WHY:/EFFECT: lines; last mention: comment #%s by %s at %s)\n' \
+    "$(tail -n1 <<<"$MENTION_NOBLOCK" | cut -f1)" "$(tail -n1 <<<"$MENTION_NOBLOCK" | cut -f2)" "$(tail -n1 <<<"$MENTION_NOBLOCK" | cut -f3)"
+fi
+[ "$JSON" = 1 ] || printf '\n' 
+printf 'WHY\n%s\n\n' "$why"
+printf 'WHAT CHANGED\n%s\n\n' "$what"
+printf 'USER-VISIBLE EFFECT\n%s\n\n' "$eff"
+if [ -n "$rev_line" ]; then
+  printf 'REVIEW\n%s\n' "$rev_line"
+  # Ranking is invisible unless it says what it passed over: a clearance that silently ignored a newer comment
+  # is indistinguishable from one that never saw it, which is the whole defect this fixes.
+  if [ -n "${rev_disagree:-}" ]; then printf 'REVIEW-NOTE\n%s\n' "$rev_disagree"; fi
+  if [ -n "${flm_newer_passed:-}" ]; then printf 'REVIEW-NOTE\nnewer verdict comment(s) on this bead were NOT used:\n%s' "$flm_newer_passed"; fi
+  [ "${rev_author_ignored:-0}" -gt 0 ] && printf '        (%d verdict comment(s) by the branch author lane ignored - they cannot mask another actor review; comment indices: %s)\n' "$rev_author_ignored" "${rev_author_ignored_shas:-}"
+  printf '\n'
+fi
+if [ "$gatestate" != NONE ]; then
+  # The TREE is what the gate measures (`fleet-check` caches by tree), and it is the only identifier that
+  # survives the `git commit --amend` the merger does to add this very section. Record both.
+  printf 'GATE\n%s for tree %s (cached for commit %s)%s%s%s\n' "$gatestate" "${gatetree:-?}" "${gatesha:-?}" \
+    "${gatetook:+ in ${gatetook}s}" "${gateran:+ run by $gateran}" "${gatemore:+ at $gatemore}"
+  [ -n "$gatelog" ] && printf 'Log %s\n' "$gatelog"
+  [ -n "$gate_identity" ] && printf 'Identity %s\n' "$gate_identity"
+elif [ -n "$target_tree" ]; then
+  printf 'GATE\nno cached verdict for tree %s (commit %s) yet: NOT a pass. The batch gate result goes in this\nsection with\n' "${target_tree:0:12}" "${gatesha:-this commit}"
+  printf '  git commit --amend -F <(fleet-land-message --gate <merged-sha> %s %s)\n' "$BEAD" "$BRANCH"
+  [ -n "$gate_identity" ] && printf 'Identity %s\n' "$gate_identity"
+else
+  printf 'GATE\nno cached verdict yet (merge tree pending: NOT a pass). The batch gate result goes in this\nsection with\n'
+  printf '  git commit --amend -F <(fleet-land-message --gate <merged-sha> %s %s)\n' "$BEAD" "$BRANCH"
+fi
+if [ -n "$budget" ]; then printf '\nPROMPT BUDGET\n%s\n' "$budget"; fi
+if [ -n "$spun" ]; then printf '\nSPUN OUT OF REVIEW\n%s\n' "$spun"; fi
+if [ -n "$relnotes" ]; then printf '\nRELEASE-NOTE\n%s\n' "$relnotes"; fi
+if [ -z "$what" ] || [ "$hand_has_what" != 1 ]; then
+  printf '\n(%s' "$LD_LEAD"
+  if [ -n "$MENTION_NOBLOCK" ]; then
+    printf ' %s comment(s) mention LAND-SUMMARY and contain no block, so none was used:\n' "$(grep -c . <<<"$MENTION_NOBLOCK")"
+    printf '  comment #%s by %s at %s\n' "$(cut -f1 <<<"$MENTION_NOBLOCK" | paste -sd, -)" "$(cut -f2 <<<"$MENTION_NOBLOCK" | paste -sd, -)" "$(cut -f3 <<<"$MENTION_NOBLOCK" | paste -sd, -)"
+  fi
+  printf ')\n'
+fi

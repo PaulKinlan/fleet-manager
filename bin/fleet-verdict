@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# fleet-verdict — deterministic verdict recording helper for reviewer lanes (roles/reviewer.md).
+#
+# Usage:
+#   fleet-verdict <bead> <PASS|PASS-with-notes|FAIL> --reproduced "<what>" [--notes "<notes>"] [--findings "<ids>"]
+#
+# Resolves delta, models, gate status; writes canonical VERDICT comment;
+# updates labels (reviewed, cleared:<sha>, merge-queue on PASS; reviewed, review-failed on FAIL);
+# pushes Dolt; triggers fleet-merge-train on PASS; and self-retires idle reviewer.
+set -euo pipefail
+
+usage="usage: fleet-verdict <bead> <PASS|PASS-with-notes|FAIL> --reproduced \"<what>\" [--notes \"<notes>\"] [--findings \"<ids>\"]"
+[ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+
+bead="$1"
+verdict="$2"
+shift 2
+
+FLEET_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+LANES_SH="${FLEET_LANES_SH:-$FLEET_DIR/remote/lanes.sh}"
+
+reproduced=""
+notes=""
+findings=""
+rev_model_override=""
+author_model_override=""
+branch_override=""
+commit_override=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --reproduced) reproduced="${2:-}"; shift 2 ;;
+    --notes) notes="${2:-}"; shift 2 ;;
+    --findings) findings="${2:-}"; shift 2 ;;
+    --reviewer-model) rev_model_override="${2:-}"; shift 2 ;;
+    --author-model) author_model_override="${2:-}"; shift 2 ;;
+    --branch) branch_override="${2:-}"; shift 2 ;;
+    --commit|--sha|--tip) commit_override="${2:-}"; shift 2 ;;
+    *) echo "fleet-verdict: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$reproduced" ] || { echo "fleet-verdict: --reproduced <what> is required" >&2; exit 2; }
+
+verdict_norm=$(tr '[:lower:]' '[:upper:]' <<<"$verdict")
+case "$verdict_norm" in
+  PASS) verdict_tok="PASS"; is_pass=1 ;;
+  PASS-WITH-NOTES) verdict_tok="PASS-with-notes"; is_pass=1 ;;
+  FAIL) verdict_tok="FAIL"; is_pass=0 ;;
+  *) echo "fleet-verdict: invalid verdict '$verdict' (must be PASS, PASS-with-notes, or FAIL)" >&2; exit 2 ;;
+esac
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "fleet-verdict: not inside a git repository" >&2
+  exit 1
+}
+
+# Resolve reviewer model
+rev_model=""
+if [ -n "$rev_model_override" ]; then
+  rev_model="$rev_model_override"
+elif [ -n "${FLEET_MODEL:-}" ]; then
+  rev_model="$FLEET_MODEL"
+elif [ -n "${FLEET_LANE:-}" ] && [ -f "$HOME/.fleet/lanes/${FLEET_LANE}.model" ]; then
+  rev_model=$(cat "$HOME/.fleet/lanes/${FLEET_LANE}.model" 2>/dev/null | tr -d '[:space:]')
+fi
+if [ -z "$rev_model" ]; then
+  rev_model="deepseek/deepseek-flash"
+fi
+
+# Resolve author model
+author_model=""
+if [ -n "$author_model_override" ]; then
+  author_model="$author_model_override"
+else
+  IMPL_RESOLVER="${FLEET_IMPL_MODEL_RESOLVER:-$FLEET_DIR/remote/impl-model.sh}"
+  if [ -x "$IMPL_RESOLVER" ]; then
+    author_model=$(bash "$IMPL_RESOLVER" "$bead" 2>/dev/null || true)
+  fi
+  if [ -z "$author_model" ]; then
+    assignee=$( ( cd "$repo" && bd show "$bead" --json 2>/dev/null ) | jq -r '.[0].assignee // empty' || true)
+    if [ -n "$assignee" ]; then
+      local_lane="${assignee#"$VM"-}"
+      [ -f "$HOME/.fleet/lanes/$local_lane.model" ] && author_model=$(cat "$HOME/.fleet/lanes/$local_lane.model" 2>/dev/null | tr -d '[:space:]')
+      if [ -z "$author_model" ] && [ -f "$HOME/.fleet/lanes/${assignee#*-}.model" ]; then
+        author_model=$(cat "$HOME/.fleet/lanes/${assignee#*-}.model" 2>/dev/null | tr -d '[:space:]')
+      fi
+    fi
+  fi
+  if [ -z "$author_model" ]; then
+    author_model="deepseek/deepseek-flash"
+  fi
+fi
+
+# Check cross-family rule
+if [ -r "$FLEET_DIR/bin/fleet-verdict-words.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$FLEET_DIR/bin/fleet-verdict-words.sh"
+  if [ "$is_pass" -eq 1 ]; then
+    if fleet_verdict_same_family "$rev_model" "$author_model"; then
+      echo "fleet-verdict: warning: reviewer ($rev_model) and author ($author_model) are same family!" >&2
+    fi
+  fi
+fi
+
+default_branch="${FLEET_DEFAULT_BRANCH:-main}"
+
+# Determine branch
+branch="$branch_override"
+if [ -z "$branch" ]; then
+  curr_branch=$(git -C "$repo" branch --show-current 2>/dev/null || true)
+  # A reviewer lane runs on its own worktree branch (e.g. fleet/rev-*). Never treat the reviewer's
+  # own checkout as the branch under review: find the implementer's feature branch from bead handoff comments.
+  if [[ "$curr_branch" =~ ^fleet/ && ! "$curr_branch" =~ ^fleet/rev- && "$curr_branch" != "fleet/${FLEET_LANE:-}" ]]; then
+    branch="$curr_branch"
+  else
+    branch_from_comm=""
+    for b_cand in $( ( cd "$repo" && bd comments "$bead" --json 2>/dev/null ) | jq -r '.[].text // ""' | grep -oE '(origin/)?fleet/[A-Za-z0-9._-]+' | grep -vE '(origin/)?fleet/rev-' | tac || true); do
+      b_clean="${b_cand#origin/}"
+      if git -C "$repo" rev-parse -q --verify "origin/$b_clean^{commit}" >/dev/null 2>&1 || git -C "$repo" rev-parse -q --verify "$b_clean^{commit}" >/dev/null 2>&1; then
+        branch_from_comm="$b_clean"
+        break
+      fi
+    done
+    if [ -n "$branch_from_comm" ]; then
+      branch="$branch_from_comm"
+    else
+      for rbranch in $(git -C "$repo" for-each-ref --format='%(refname:short)' refs/remotes/origin/fleet/ | grep -vE 'origin/fleet/rev-'); do
+        if git -C "$repo" log -n 50 "$rbranch" --grep="$bead" --format="%H" 2>/dev/null | grep -q .; then
+          branch="${rbranch#origin/}"
+          break
+        fi
+      done
+    fi
+    # Only fallback to curr_branch if no feature branch could be determined anywhere
+    if [ -z "$branch" ] && [[ "$curr_branch" =~ ^fleet/ ]]; then
+      branch="$curr_branch"
+    fi
+  fi
+fi
+if [ -z "$branch" ]; then
+  branch="fleet/${FLEET_LANE:-unknown}"
+fi
+
+# Fetch refs if origin exists
+if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+  git -C "$repo" fetch -q origin "$branch" 2>/dev/null || true
+  git -C "$repo" fetch -q origin "$default_branch" 2>/dev/null || true
+fi
+
+target_ref=""
+def_ref=""
+for cand in "origin/$default_branch" "$default_branch"; do
+  if git -C "$repo" rev-parse -q --verify "$cand^{commit}" >/dev/null 2>&1; then
+    def_ref="$cand"
+    break
+  fi
+done
+
+if [ -n "$commit_override" ]; then
+  if ! git -C "$repo" rev-parse -q --verify "$commit_override^{commit}" >/dev/null 2>&1; then
+    echo "fleet-verdict: refused: commit '$commit_override' not found" >&2
+    exit 1
+  fi
+  commit_full=$(git -C "$repo" rev-parse "$commit_override^{commit}")
+  if [ -n "$def_ref" ]; then
+    def_full=$(git -C "$repo" rev-parse "$def_ref^{commit}" 2>/dev/null || true)
+    if [ "$commit_full" = "$def_full" ]; then
+      echo "fleet-verdict: refused: commit '$commit_override' is the tip of default branch '$default_branch' (not a feature tip)" >&2
+      exit 1
+    fi
+  fi
+  # Verify commit_override belongs to branch if branch ref exists
+  branch_ref=""
+  for b_cand in "origin/$branch" "$branch"; do
+    if git -C "$repo" rev-parse -q --verify "$b_cand^{commit}" >/dev/null 2>&1; then
+      branch_ref="$b_cand"
+      break
+    fi
+  done
+  if [ -n "$branch_ref" ]; then
+    if ! git -C "$repo" merge-base --is-ancestor "$commit_full" "$branch_ref" 2>/dev/null; then
+      echo "fleet-verdict: refused: commit '$commit_override' is not an ancestor of branch '$branch_ref'" >&2
+      exit 1
+    fi
+  fi
+  target_ref="$commit_override"
+else
+  for cand in "$branch" "origin/$branch" "FETCH_HEAD" "HEAD"; do
+    if git -C "$repo" rev-parse -q --verify "$cand^{commit}" >/dev/null 2>&1; then
+      target_ref="$cand"
+      break
+    fi
+  done
+fi
+
+if [ -n "$target_ref" ]; then
+  tip_full=$(git -C "$repo" rev-parse "$target_ref")
+  tip_short=$(git -C "$repo" rev-parse --short "$tip_full")
+  
+  if [ -n "$def_ref" ]; then
+    mb=$(git -C "$repo" merge-base "$def_ref" "$tip_full" 2>/dev/null || true)
+  else
+    mb=$(git -C "$repo" rev-parse "$tip_full~1" 2>/dev/null || true)
+  fi
+  [ -n "$mb" ] || mb="$tip_full"
+  mb_short=$(git -C "$repo" rev-parse --short "$mb")
+
+  diff_stat=$(git -C "$repo" diff --shortstat "$mb..$tip_full" 2>/dev/null || echo "")
+  n_files=$(git -C "$repo" diff --name-only "$mb..$tip_full" 2>/dev/null | wc -l | tr -d ' ')
+  
+  ins=$(grep -oE '[0-9]+ insertion' <<<"$diff_stat" | awk '{print $1}' || echo "0")
+  del=$(grep -oE '[0-9]+ deletion' <<<"$diff_stat" | awk '{print $1}' || echo "0")
+  plus_minus="+${ins:-0}/-${del:-0}"
+else
+  tip_full=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo "0000000")
+  tip_short=${tip_full:0:7}
+  mb_short=${tip_full:0:7}
+  n_files=0
+  plus_minus="+0/-0"
+fi
+
+# Gate status
+# fleet-g8lxv: implementers run only the FAST gate (fleet-check --fast); the FULL gate runs
+# once, on the merger's merged union. Querying only the full record therefore left every
+# reviewer verdict on an implementer tip at "UNKNOWN: no cached verdict" even when a fast
+# PASS was cached for that exact tree. Same order as bin/fleet-land-message's read_gate:
+# full first (it is the stronger verdict when it exists), fast as the fallback.
+gate_line="UNKNOWN: no cached verdict"
+gate_check_status() { # [--fast]
+  if command -v fleet-check >/dev/null 2>&1; then
+    fleet-check --status "$@" "$tip_full" 2>/dev/null || true
+  elif [ -x "$FLEET_DIR/bin/fleet-check" ]; then
+    "$FLEET_DIR/bin/fleet-check" --status "$@" "$tip_full" 2>/dev/null || true
+  fi
+}
+gate_state_of() { # <json>
+  jq -r '.state // "UNKNOWN"' <<<"$1" 2>/dev/null || echo "UNKNOWN"
+}
+
+status_json=$(gate_check_status)
+gate_kind="full"
+gate_state=""
+[ -n "$status_json" ] && gate_state=$(gate_state_of "$status_json")
+case "$gate_state" in
+  ""|UNKNOWN|NONE)
+    fast_json=$(gate_check_status --fast)
+    fast_state=""
+    [ -n "$fast_json" ] && fast_state=$(gate_state_of "$fast_json")
+    case "$fast_state" in
+      ""|UNKNOWN|NONE) ;;
+      *) status_json="$fast_json"; gate_state="$fast_state"; gate_kind="fast" ;;
+    esac
+    ;;
+esac
+
+if [ -n "$status_json" ] && [ -n "$gate_state" ] && [ "$gate_state" != "UNKNOWN" ] && [ "$gate_state" != "NONE" ]; then
+  gate_lane=$(jq -r '.record.lane // .lane // "unknown"' <<<"$status_json" 2>/dev/null || echo "unknown")
+  gate_at=$(jq -r '.record.at // .at // "unknown"' <<<"$status_json" 2>/dev/null || echo "unknown")
+  rec_kind=$(jq -r '.kind // .record.kind // empty' <<<"$status_json" 2>/dev/null || true)
+  [ -n "$rec_kind" ] && gate_kind="$rec_kind"
+  gate_line="fleet-check $gate_state for $tip_short ($gate_kind gate, cached, run by $gate_lane at $gate_at)"
+fi
+
+verdict_comment="VERDICT: $verdict_tok (reviewer $rev_model vs implementer $author_model)
+Delta: $bead $mb_short..$tip_short ($n_files files, $plus_minus)   branch $branch
+Gate: $gate_line
+Reproduced: $reproduced
+Notes: ${notes:-none}
+Findings: ${findings:-none}"
+
+# Record comment
+( cd "$repo" && bd comments add "$bead" "$verdict_comment" )
+
+# Label updates
+if [ "$is_pass" -eq 1 ]; then
+  for cl in $( ( cd "$repo" && bd show "$bead" --json 2>/dev/null ) | jq -r '.[0].labels // [] | .[]' | grep -E '^(cleared:|review-failed$)'); do
+    ( cd "$repo" && bd update "$bead" --remove-label "$cl" 2>/dev/null ) || true
+  done
+  ( cd "$repo" && bd update "$bead" --add-label reviewed --add-label "cleared:$tip_short" --add-label merge-queue )
+else
+  for cl in $( ( cd "$repo" && bd show "$bead" --json 2>/dev/null ) | jq -r '.[0].labels // [] | .[]' | grep -E '^cleared:'); do
+    ( cd "$repo" && bd update "$bead" --remove-label "$cl" 2>/dev/null ) || true
+  done
+  ( cd "$repo" && bd update "$bead" --remove-label merge-queue --add-label reviewed --add-label review-failed )
+fi
+
+# Push Dolt
+( cd "$repo" && bd dolt push 2>/dev/null ) || true
+
+# Trigger merge train on PASS
+if [ "$is_pass" -eq 1 ]; then
+  if command -v fleet-merge-train >/dev/null 2>&1; then
+    nohup fleet-merge-train >/dev/null 2>&1 &
+  elif [ -x "$FLEET_DIR/bin/fleet-merge-train" ]; then
+    nohup "$FLEET_DIR/bin/fleet-merge-train" >/dev/null 2>&1 &
+  fi
+fi
+
+# Self-retire if idle
+if [ -n "${FLEET_LANE:-}" ]; then
+  remaining=$( ( cd "$repo" && bd list --assignee "$FLEET_LANE" --json 2>/dev/null ) | jq -r --arg b "$bead" '[.[] | select(.id != $b and .status != "closed" and .status != "resolved")] | length' 2>/dev/null || echo "0")
+  if [ "$remaining" -eq 0 ]; then
+    echo "fleet-verdict: review queue empty; self-retiring reviewer lane $FLEET_LANE..."
+    if [ -x "$LANES_SH" ]; then
+      nohup bash "$LANES_SH" retire "$FLEET_LANE" >/dev/null 2>&1 &
+    fi
+  fi
+fi
+
+echo "fleet-verdict: recorded $verdict_tok for $bead (tip: $tip_short)"
+exit 0

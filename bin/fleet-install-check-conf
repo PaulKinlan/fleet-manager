@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Install the fleet hub's tracked gate contract after it lands. Never runs on checkout.
+set -euo pipefail
+usage='usage: fleet-install-check-conf [--apply]  (run from canonical ~/fleet on main)'
+case ${1:-} in '') apply=0;; --apply) apply=1;; *) echo "$usage" >&2; exit 2;; esac
+[ "$#" -le 1 ] || { echo "$usage" >&2; exit 2; }
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || { echo 'not in a git repo' >&2; exit 2; }
+repo=$(cd "$repo" && pwd -P)
+[ -d "$HOME/fleet" ] || { echo 'refusing: canonical ~/fleet is absent' >&2; exit 2; }
+canonical=$(cd "$HOME/fleet" && pwd -P)
+[ "$repo" = "$canonical" ] && [ "$(git -C "$repo" branch --show-current)" = main ] || {
+  echo 'refusing: install only from canonical ~/fleet on main, never a worktree' >&2; exit 2;
+}
+source_file="$repo/tools/check.conf"
+target="$HOME/.fleet/check.conf"
+[ -f "$source_file" ] && [ ! -L "$source_file" ] || { echo 'refusing: missing or symlinked tracked tools/check.conf' >&2; exit 2; }
+[ "$(git -C "$repo" ls-files --error-unmatch tools/check.conf 2>/dev/null)" = tools/check.conf ] || {
+  echo 'refusing: tools/check.conf is not tracked' >&2; exit 2;
+}
+# Do not allow an uncommitted or pre-landing change to configure the machine.
+git -C "$repo" diff --quiet HEAD -- tools/check.conf || { echo 'refusing: tools/check.conf differs from HEAD' >&2; exit 2; }
+[ "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$repo" rev-parse refs/remotes/origin/main)" ] || {
+  echo 'refusing: local main is not at the fetched origin/main tip' >&2; exit 2;
+}
+printf '%s\n' '=== current ~/.fleet/check.conf ==='
+if [ -f "$target" ]; then cat "$target"; else echo '(absent)'; fi
+printf '%s\n' "=== tracked source $source_file ==="
+cat "$source_file"
+# A source file is trusted shell, but an accidental worktree or external runner path
+# must not repoint the machine-global fast gate. Source only after showing the plan.
+CHECK_FAST_CMD= CHECK_FAST_PASS_RE= CHECK_FAST_MANIFEST_RE= CHECK_FAST_CONTRACT_OWNER=
+# shellcheck disable=SC1090
+source "$source_file"
+[ -n "${CHECK_FAST_PASS_RE}${CHECK_FAST_MANIFEST_RE}" ] || { echo 'refusing: no CHECK_FAST_PASS_RE or CHECK_FAST_MANIFEST_RE in tracked contract' >&2; exit 2; }
+common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
+[ -n "$CHECK_FAST_CONTRACT_OWNER" ] && [ "$(realpath -m "$CHECK_FAST_CONTRACT_OWNER")" = "$(realpath -m "$common")" ] || {
+  echo 'refusing: tracked CHECK_FAST_CONTRACT_OWNER does not name the installing repo' >&2; exit 2;
+}
+case "$CHECK_FAST_CMD" in
+  'bash '*) runner=${CHECK_FAST_CMD#bash };;
+  *) echo 'refusing: CHECK_FAST_CMD must name a single bash script' >&2; exit 2;;
+esac
+[[ "$runner" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo 'refusing: CHECK_FAST_CMD contains shell operators or unsupported path' >&2; exit 2; }
+case "$runner" in /*) resolved=$(realpath -e -- "$runner" 2>/dev/null || true);; *) resolved=$(realpath -e -- "$repo/$runner" 2>/dev/null || true);; esac
+case "$resolved" in "$repo"/*) :;; *) echo 'refusing: CHECK_FAST_CMD names a path outside the installing repo' >&2; exit 2;; esac
+# Reject explicit external shell script paths in the full gate too; ordinary tools
+# (python3, node, bash on repo-relative test files) and /tmp diagnostic files remain valid.
+if grep -Eq '(^|[[:space:];|&])(bash|sh|source|\.)[[:space:]]+"?(\.\./|/|\$HOME/)' <<<"$CHECK_CMD"; then
+  echo 'refusing: CHECK_CMD invokes a shell script path outside the installing repo' >&2; exit 2
+fi
+if [ "$apply" = 0 ]; then echo 'dry-run: no machine-global config changed'; exit 0; fi
+# Both the canonical hub install and fleet new on a project VM now use ONE
+# backup/atomic-replace/retention implementation. This script owns hub source
+# validation; the VM path runs before its project repo even exists.
+source "$(dirname "$0")/../remote/check-conf-atomic.sh"
+install_global_check_conf "$source_file"

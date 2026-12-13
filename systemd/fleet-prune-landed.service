@@ -1,0 +1,9 @@
+[Unit]
+Description=Prune merged and landed fleet branches and local worktrees
+Documentation=https://github.com/PaulKinlan/fleet-manager
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@HOME@
+ExecStart=/bin/bash @HOME@/fleet/remote/prune-landed.sh

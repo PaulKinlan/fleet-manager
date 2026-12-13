@@ -1,0 +1,7 @@
+[Unit]
+Description=Nightly software-factory audit line
+
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=/bin/bash @HOME@/fleet/remote/factory-nightly.sh

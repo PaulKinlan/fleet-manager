@@ -1,0 +1,1262 @@
+#!/usr/bin/env bash
+# fleet-check — the project's FULL gate, run at most ONCE per source tree on this VM.
+#
+#   fleet-check            run (or reuse) the full gate for the current commit's tree, detached;
+#                          you are woken with a "[check]" message when it finishes. End your turn.
+#   fleet-check --status [<sha>] [--repo <dir>]  decision read: only a verified verdict can be PASS
+#   fleet-check --history [<sha>] [--repo <dir>] historical read: raw record, never clearance
+#                                                both default to HEAD; neither runs a gate
+#   fleet-check --stop            stop a running check for this tree (kills its whole process group)
+#   fleet-check --fast            the project's FAST gate (CHECK_FAST_CMD: changed/affected tests, lint, build) for
+#                                 implementers; cached separately. The FULL gate runs once, on the merger's union.
+#
+# Why: measured 2026-10-06, a change paid for the full suite three times (implementer, reviewer
+# "reproduction", merger), each minutes of 2-vCPU time. The verdict is a property of the TREE, so:
+#   - the result is cached in ~/.fleet/checks/<tree>.json and shared by every lane on the VM;
+#   - a merger landing an up-to-date reviewed branch gets the same tree -> instant cached PASS;
+#   - if main moved, the merged tree differs and the gate runs again (as it must);
+#   - two lanes asking for the same tree while it runs share ONE run (both are woken).
+# Only a CLEAN worktree can be checked (commit first): the cache key must describe what was tested.
+# The command is per project: ~/.fleet/check.conf  CHECK_CMD="..."  CHECK_TIMEOUT=2400
+# (auto-detected from deno.json / package.json if absent; coord may set it).
+set -uo pipefail
+# fleet-v7j3: --fast is accepted in ANY position, and an unrecognised flag is REFUSED rather than
+# absorbed. The old form tested only "$1", so `fleet-check --status --fast <tree>` dropped --fast,
+# went looking for the FULL record and answered {"state":"NONE","kind":"full"} for a tree that had a
+# fast PASS - a confident answer to a question nobody asked, indistinguishable from a real absence.
+# Four sightings across two lanes in one day (agents-factory, 2026-10-10). A tool must not answer a
+# question it did not receive.
+FAST=""; FORCE_FULL=""; FORCE_RERUN=""; _args=()
+for _a in "$@"; do
+  case "$_a" in
+    --fast) FAST=1 ;;
+    --full) FORCE_FULL=1 ;;   # the explicit "yes, I mean the full gate" for a non-merger lane
+    --retry|--rerun) FORCE_RERUN=1 ;;
+    *) _args+=("$_a") ;;
+  esac
+done
+set -- "${_args[@]+${_args[@]}}"
+case "${1:-}" in ""|--status|--history|--stop|--migrate-fast) ;; *) sed -n 2,6p "$0" | sed 's/^# \{0,1\}//'; exit 2;; esac   # fleet-ru1: no stray flag starts a gate
+C="$HOME/.fleet/checks"
+# Decision and historical reads must not even create an empty cache directory.
+case "${1:-}" in --status|--history) ;; *) mkdir -p "$C" ;; esac
+FLEET_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PRODUCER_VERIFIER="$FLEET_DIR/remote/producer-verdict.py"
+_caller_check_timeout="${CHECK_TIMEOUT:-}"
+_caller_check_fast_timeout="${CHECK_FAST_TIMEOUT:-}"
+CHECK_CONF="${FLEET_CHECK_CONF:-$HOME/.fleet/check.conf}"
+[ -f "$CHECK_CONF" ] && source "$CHECK_CONF"
+[ -n "$_caller_check_timeout" ] && CHECK_TIMEOUT="$_caller_check_timeout"
+[ -n "$_caller_check_fast_timeout" ] && CHECK_FAST_TIMEOUT="$_caller_check_fast_timeout"
+# A VM may host more than one checkout. A machine-global declaration belongs
+# only to the git repository that installed it, including that repo's worktrees.
+contract_owner=${CHECK_FAST_CONTRACT_OWNER:-}
+repo_origin_id() {  # <repo checkout>: canonical GitHub owner/name, never a path alias
+  local url path
+  url=$(git -C "$1" config --get remote.origin.url 2>/dev/null || true)
+  case "$url" in
+    https://github.int.exe.xyz/*) path=${url#https://github.int.exe.xyz/} ;;
+    https://github.com/*) path=${url#https://github.com/} ;;
+    git@github.int.exe.xyz:*) path=${url#git@github.int.exe.xyz:} ;;
+    git@github.com:*) path=${url#git@github.com:} ;;
+    *) return 1 ;;
+  esac
+  path=${path%.git}
+  [[ "$path" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  printf '%s' "${path,,}"
+}
+contract_matches_repo() {  # <git checkout root> <owner git-common-dir>
+  local common current_id owner_id
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  [ -n "$common" ] || return 1
+  [ "$(realpath -m "$common")" = "$(realpath -m "$2")" ] && return 0
+  current_id=$(repo_origin_id "$1" || true)
+  owner_id=$(repo_origin_id "$(dirname "$2")" || true)
+  [ -n "$current_id" ] && [ "$current_id" = "$owner_id" ]
+}
+scope_contract_for() {  # <git checkout root or empty>
+  [ -n "${CHECK_FAST_PASS_RE:-}${CHECK_FAST_MANIFEST_RE:-}" ] || return 0
+  # Explicit isolated test/preview configs without an owner remain scoped to the
+  # caller, never installed globally. Installed declarations MUST name an owner.
+  if [ -z "$contract_owner" ] && [ -n "${FLEET_CHECK_CONF:-}" ]; then return 0; fi
+  if ! contract_matches_repo "$1" "$contract_owner"; then
+    unset CHECK_FAST_PASS_RE CHECK_FAST_MANIFEST_RE CHECK_FAST_NO_WORK_RE CHECK_FAST_NO_WORK_POLICY CHECK_FAST_COVERAGE_REQUIRED
+  fi
+}
+GATE_KIND=$([ -n "$FAST" ] && echo fast || echo full)
+if [ "${1:-}" = --migrate-fast ]; then
+  shift
+  case "${1:-}" in ''|--apply) ;; *) echo 'fleet-check --migrate-fast [--apply]' >&2; exit 2;; esac
+  apply=(); [ "${1:-}" = --apply ] && apply=(--apply)
+  if [ ${#apply[@]} -gt 0 ]; then
+    # An isolated FLEET_CHECK_CONF is for preview only. Applying with its temporary
+    # declaration would leave the real resolver unable to certify migrated PASSes.
+    real_conf="$HOME/.fleet/check.conf"
+    unset CHECK_FAST_PASS_RE CHECK_FAST_MANIFEST_RE CHECK_FAST_NO_WORK_RE CHECK_FAST_NO_WORK_POLICY CHECK_FAST_COVERAGE_REQUIRED CHECK_FAST_CONTRACT_OWNER
+    [ -f "$real_conf" ] && source "$real_conf"
+    contract_owner=${CHECK_FAST_CONTRACT_OWNER:-}
+    if [ -z "${CHECK_FAST_PASS_RE:-}${CHECK_FAST_MANIFEST_RE:-}" ]; then
+      echo 'fleet-check --migrate-fast: refusing --apply: real ~/.fleet/check.conf has no CHECK_FAST_PASS_RE or CHECK_FAST_MANIFEST_RE (FLEET_CHECK_CONF is preview-only)' >&2
+      exit 2
+    fi
+  fi
+  if [ ${#apply[@]} -gt 0 ]; then
+    if [ -z "$contract_owner" ]; then
+      echo 'fleet-check --migrate-fast: refusing --apply without CHECK_FAST_CONTRACT_OWNER in real ~/.fleet/check.conf' >&2
+      exit 2
+    fi
+    if ! contract_matches_repo "$(pwd)" "$contract_owner"; then
+      echo 'fleet-check --migrate-fast: refusing --apply outside the declaring repository' >&2
+      exit 2
+    fi
+  fi
+  proof_args=(--no-work-policy "${CHECK_FAST_NO_WORK_POLICY:-unknown}"); [ "${CHECK_FAST_COVERAGE_REQUIRED:-0}" = 1 ] && proof_args+=(--coverage-required)
+  [ -z "$contract_owner" ] || proof_args+=(--owner-git-dir "$contract_owner")
+  python3 "$PRODUCER_VERIFIER" migrate "$C" "${CHECK_FAST_PASS_RE:-}" "${CHECK_FAST_NO_WORK_RE:-}" "${CHECK_FAST_MANIFEST_RE:-}" "${proof_args[@]}" "${apply[@]}"
+  exit $?
+fi
+
+# fleet-8pqa: A RECORD IS A VERDICT FOR THE TREE IT WAS PRODUCED AGAINST, AND IT MUST SAY SO ITSELF.
+# The cache KEY is not the identity: this script looks a record up by the target tree, but nothing stopped a
+# record from arriving under this tree's name while describing ANOTHER tree - and the reader asked the
+# artifact nothing about it. It served such a record as this tree's verdict, and the --status path even
+# stamped the CALLER's repo onto it (. + {repo:$r}), so the artifact ended up asserting a checkout it had
+# never run in. That is the defect audio-feed reported: a reporter that can vouch for a tree it never
+# exercised makes the load-bearing claim ('my gate is green') evidence of nothing - their record named
+# another tree's suites while the branch's own test file never ran.
+# THE REPO FIELD IS DELIBERATELY NOT A REFUSAL ON ITS OWN. The cache is shared by every lane on this VM on
+# purpose ('the verdict is a property of the TREE', see the header), so the MERGER reading a lane's record
+# for the same tree with its OWN --repo is the NORMAL case - bin/fleet-land-message:read_gate does exactly
+# that. Refusing on a repo difference would turn every lane's fast-gate PASS into 'no gate' for the merger,
+# i.e. it would break the mechanism that saves the fleet three suite runs per change. What is refused is the
+# TREE (the field that decides whether the suites apply at all) and the KIND; the producing checkout is
+# carried in the output as `produced_in` so the artifact's own claim stays visible instead of being lost.
+# Sets: rec_state ("" = the record matches), rec_reason, and the record's own tree/repo/kind fields.
+record_identity() {  # <record file> <target tree> <requested kind>
+  rec_tree_field=$(jq -r '.tree // empty' "$1" 2>/dev/null || true)
+  rec_repo_field=$(jq -r '.repo // empty' "$1" 2>/dev/null || true)
+  rec_kind_field=$(jq -r '.kind // empty' "$1" 2>/dev/null || true)
+  rec_state=""; rec_reason=""; rec_proof='{}'
+  if [ -z "$rec_tree_field" ]; then
+    rec_state="UNKNOWN"; rec_reason="the cached record does not name the tree it exercised (no .tree field), so it cannot vouch for $2"
+  elif [ "$rec_tree_field" != "$2" ]; then
+    rec_state="STALE"; rec_reason="the cached record was produced for a DIFFERENT tree: record .tree=$rec_tree_field, target tree=$2"
+  elif [ -n "$rec_kind_field" ] && [ "$rec_kind_field" != "$3" ]; then
+    rec_state="STALE"; rec_reason="the cached record is a $rec_kind_field gate, but a $3 gate was asked for"
+  elif [ "$3" = fast ] && [ "$(jq -r '.state // empty' "$1" 2>/dev/null)" = PASS ]; then
+    # Re-read the final attempt from the preserved log. A raw legacy PASS is unverified
+    # until the explicit migration corrects state and provenance on disk.
+    local proof_args=(--no-work-policy "${CHECK_FAST_NO_WORK_POLICY:-unknown}"); [ "${CHECK_FAST_COVERAGE_REQUIRED:-0}" = 1 ] && proof_args+=(--coverage-required)
+    [ -z "$contract_owner" ] || proof_args+=(--owner-git-dir "$contract_owner")
+    [ -z "${top:-}" ] || proof_args+=(--reader-repo "$top")
+    rec_proof=$(python3 "$PRODUCER_VERIFIER" record "$1" "${CHECK_FAST_PASS_RE:-}" "${CHECK_FAST_NO_WORK_RE:-}" "${CHECK_FAST_MANIFEST_RE:-}" "${proof_args[@]}" 2>/dev/null || true)
+    if [ "$(jq -r '.state // "UNKNOWN"' <<<"$rec_proof" 2>/dev/null)" != PASS ]; then
+      rec_state="UNKNOWN"
+      rec_reason=$(jq -r '.reason // "producer verdict could not be verified"' <<<"$rec_proof" 2>/dev/null || echo "producer verdict could not be verified")
+    fi
+  fi
+}
+if [ "${1:-}" = --status ] || [ "${1:-}" = --history ]; then   # decision vs historical read is explicit at the call site
+  read_intent=$1
+  shift
+  target="HEAD"
+  worktree_dir=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo|--worktree)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then
+          jq -nc --arg s "$target" --arg err "missing path argument to $1" '{state:"UNKNOWN",asked:$s,error:$err}'
+          exit 2
+        fi
+        worktree_dir="$2"
+        shift 2
+        ;;
+      --repo=*|--worktree=*)
+        worktree_dir="${1#*=}"
+        if [ -z "$worktree_dir" ]; then
+          jq -nc --arg s "$target" --arg err "empty path argument to ${1%%=*}" '{state:"UNKNOWN",asked:$s,error:$err}'
+          exit 2
+        fi
+        shift
+        ;;
+      -*)
+        # fleet-v7j3: an unknown flag used to fall through to the target-sha branch, so it was
+        # reported as an unresolvable sha instead of as a bad argument. Refuse it by name.
+        jq -nc --arg s "$1" --arg err "unknown flag $1" '{state:"UNKNOWN",asked:$s,error:$err}'
+        exit 2
+        ;;
+      *)
+        target="$1"
+        shift
+        ;;
+    esac
+  done
+
+  git_cmd=(git)
+  if [ -n "$worktree_dir" ]; then
+    if [ ! -d "$worktree_dir" ]; then
+      jq -nc --arg r "$worktree_dir" --arg s "$target" --arg err "directory $worktree_dir does not exist" \
+        '{state:"UNKNOWN",repo:$r,asked:$s,error:$err}'
+      exit 2
+    fi
+    git_cmd=(git -C "$worktree_dir")
+  fi
+
+  top=$("${git_cmd[@]}" rev-parse --show-toplevel 2>/dev/null || echo "")
+  scope_contract_for "$top"
+  branch=$("${git_cmd[@]}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+  # A record must publish the branch that belongs to the TREE IT MEASURED (fleet-lfo14), not whatever branch the
+  # worktree named by the caller happens to have checked out: a read made from a worktree that had been switched
+  # published that checkout's branch for a tree it never looked at. That is the obs-svc re-queue failure one step
+  # earlier (that run gated the wrong branch and was only caught by reading the TREE field rather than trusting
+  # the command). If a local branch points AT the measured commit, that is the branch; when none does - detached
+  # HEAD, uncommitted work, or a tree hash rather than a commit - the checkout is the best answer available and
+  # the field is KEPT, never dropped.
+  measured=""
+  if [ -n "${target:-}" ]; then
+    measured=$("${git_cmd[@]}" rev-list -1 "$target" 2>/dev/null || echo "")
+  fi
+  if [ -n "$measured" ]; then
+    pointed=$("${git_cmd[@]}" for-each-ref --points-at "$measured" --format='%(refname:short)' refs/heads 2>/dev/null | head -1)
+    if [ -n "$pointed" ]; then branch="$pointed"; fi
+  fi
+
+  tree_unverified=""
+  t=$("${git_cmd[@]}" rev-parse "${target}^{tree}" 2>/dev/null) || {
+    if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
+      # fleet-maq2: a 40-char id that is not an object here may be a bare tree hash, or a COMMIT
+      # sha belonging to ANOTHER repo answered as a plausible NONE. Three cases, in order:
+      #
+      #  1. A CACHED RECORD for exactly this id -- checked FIRST, because a record was written by a
+      #     gate keyed on a tree, so its existence PROVES the id names a tree. This is also what
+      #     keeps "the worktree is gone but the verdict is cached" working (test 9e), which a bare
+      #     refusal breaks: the merger must still be able to read a verdict after cleanup.
+      #  2. NO repo to check against (bare-hash mode, e.g. outside a worktree) -- keep the
+      #     documented behaviour of reporting NONE for an uncached tree hash (tests 9h/9i, which
+      #     describe themselves as running outside a git repo and are now run that way).
+      #  3. INSIDE a repo, no record, and the id is not a tree object here -- REFUSE. This is the
+      #     defect: a commit sha from another repo, or a typo, was indistinguishable from a real
+      #     cache miss, and every reader downstream treats NONE as 'never measured'.
+      if [ -f "$C/$target.json" ] || [ -f "$C/$target.fast.json" ]; then
+        t="$target"
+      elif [ -z "$top" ]; then
+        t="$target"
+        tree_unverified=1
+      else
+        jq -nc --arg r "$top" --arg s "$target" \
+          --arg err "$target is not a commit or tree in $top: it names no tree object here and has no cached verdict. If it is a tree hash from another repo, pass --repo <dir> or run from that repo." \
+          '{state:"UNKNOWN",repo:$r,asked:$s,error:$err}'
+        exit 2
+      fi
+    else
+      if [ -n "$top" ]; then
+        jq -nc --arg r "$top" --arg s "$target" --arg err "cannot resolve $target in $top (fetch it?)" \
+          '{state:"UNKNOWN",repo:$r,asked:$s,error:$err}'
+        exit 2
+      else
+        local_dir="${worktree_dir:-$(pwd)}"
+        jq -nc --arg r "$local_dir" --arg s "$target" --arg err "not in a git worktree and $target is not a 40-char tree hash" \
+          '{state:"UNKNOWN",repo:$r,asked:$s,error:$err}'
+        exit 2
+      fi
+    fi
+  }
+  f="$C/$t${FAST:+.fast}.json"
+  if [ -f "$f" ]; then
+    if [ "$read_intent" = --history ]; then
+      # The raw account survives even when its identity can no longer clear a
+      # decision. An explicitly historical result is NEVER shaped like PASS.
+      jq -c --arg s "$target" --arg r "$top" --arg k "$GATE_KIND" \
+        '{state:"HISTORICAL",kind:$k,asked:$s,repo:$r,raw_state:(.state // "UNKNOWN"),record:.,note:"history only; use --status for a clearance decision"}' "$f"
+      exit 0
+    fi
+    record_identity "$f" "$t" "$GATE_KIND"
+    if [ -n "$rec_state" ]; then
+      # fleet-8pqa: NEVER report PASS for a tree this record did not exercise. The refusal names the target
+      # tree, the record's own claim, the checkout that produced it, and why - so a stale record cannot be
+      # mistaken for a missing one, and a reader can go straight to the tree the record does describe.
+      jq -nc --arg s "$target" --arg t "$t" --arg r "$top" --arg st "$rec_state" --arg why "$rec_reason" \
+        --arg rt "$rec_tree_field" --arg rr "$rec_repo_field" --arg rk "$rec_kind_field" --arg k "$GATE_KIND" \
+        '{state:$st,kind:$k,tree:$t,asked:$s,repo:$r,record:{tree:$rt,repo:$rr,kind:$rk},error:$why,
+          note:"the cached record is NOT a verdict for this tree, so nothing is reported as PASS for it: re-run the gate, or ask for the tree the record names"}'
+      exit 0
+    fi
+    # fleet-8pqa: keep the record's OWN claim about where it ran. `repo` is where the question was asked (the
+    # caller's checkout); `produced_in` is where the suite actually ran, which the old line silently overwrote.
+    jq -c --arg s "$target" --arg r "$top" --arg b "$branch" --argjson proof "$rec_proof" \
+      '. + {asked:$s} + (if $proof.identity_basis then {identity_basis:$proof.identity_basis} else {} end) + (if $proof.state == "PASS" then {verdict_source:$proof.verdict_source,verdict_log:$proof.verdict_log} + (if ($proof.reason // "") != "" then {verdict_reason:$proof.reason} else {} end) + (if $proof.escalation then {verdict_escalation:$proof.escalation} else {} end) else {} end) + (if $r != "" then (if (.repo // "") != "" and (.repo != $r) then {repo:$r,produced_in:.repo} else {repo:$r} end) else {} end) + (if $b != "" then {branch:$b} else {} end)' "$f"
+  else
+    jq -nc --arg k "$([ -n "$FAST" ] && echo fast || echo full)" --arg t "$t" --arg s "$target" \
+      --arg r "$top" --arg b "$branch" --arg unv "$tree_unverified" '
+      {state:"NONE",kind:$k,tree:$t,asked:$s,repo:$r,branch:$b}
+      + (if $unv != "" then {verified:false,
+           note:($t + " is not a tree object in " + (if $r=="" then "this directory" else $r end)
+                 + ": reported as an uncached tree hash, NOT verified here - if this is a commit sha from another repo, pass --repo <dir>")}
+         else {} end)'
+  fi
+  exit 0
+fi
+
+if [ "${1:-}" = --stop ]; then
+  # fleet-sjjqq: --stop is a control operation. It must not require FLEET_LANE, must not fail on
+  # dirty worktrees, and accepts an optional explicit target/tree argument (e.g. check --stop dead0000).
+  # fleet-51b4: A STOP SIGNALS A RUNNING RUN, NOT A FINISHED ONE. Only RUNNING is signalled and removed.
+  stop_target="${2:-HEAD}"
+  stop_tree=""
+  if [[ "$stop_target" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    stop_tree=$(git rev-parse "${stop_target}^{tree}" 2>/dev/null || echo "$stop_target")
+  else
+    stop_tree=$(git rev-parse "${stop_target}^{tree}" 2>/dev/null || true)
+  fi
+  [ -n "$stop_tree" ] || { echo "fleet-check: cannot resolve target tree for $stop_target" >&2; exit 2; }
+
+  if [ -n "$FAST" ]; then
+    rec="$C/$stop_tree.fast.json"
+  else
+    if [ -f "$C/$stop_tree.json" ] && [ "$(jq -r '.state // empty' "$C/$stop_tree.json" 2>/dev/null)" = "RUNNING" ]; then
+      rec="$C/$stop_tree.json"
+    elif [ -f "$C/$stop_tree.fast.json" ] && [ "$(jq -r '.state // empty' "$C/$stop_tree.fast.json" 2>/dev/null)" = "RUNNING" ]; then
+      rec="$C/$stop_tree.fast.json"
+    elif [ -f "$C/$stop_tree.json" ]; then
+      rec="$C/$stop_tree.json"
+    else
+      rec="$C/$stop_tree.fast.json"
+    fi
+  fi
+
+  st="NONE"
+  [ -f "$rec" ] && st=$(jq -r '.state // "NONE"' "$rec" 2>/dev/null || echo "NONE")
+  case "$st" in
+    NONE) echo "fleet-check: nothing is running for this tree (no record); nothing stopped, nothing recorded"; exit 0 ;;
+    RUNNING) : ;;
+    *) echo "fleet-check: nothing is running for this tree, so nothing was stopped; its $st record was LEFT IN PLACE (a stop must not delete a verdict, and a finished record's pid may have been reused - fleet-51b4). Read it with --status."; exit 0 ;;
+  esac
+  # fleet-4nm4: `.pid` is a PROCESS GROUP id read out of a record, and `kill -- -1` is POSIX for "every
+  # process the caller may signal" (-0 is our own group). A record carrying a sentinel pid - a planted
+  # fixture, a truncated write - would make --stop TERM and then SIGKILL this user's whole process set: on
+  # the hub, sdk-host (every lane), shelley, inbox, dashboard and vmui. Refuse anything that is not an
+  # all-digit pid above 1 before signalling. (tests/fleet-gate-check.test.sh section 26 pins the same rule.)
+  pid=$(jq -r '.pid // empty' "$rec" 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*) pid="";; esac
+  { [ -n "$pid" ] && [ "$pid" -gt 1 ]; } || pid=""
+  if [ -n "$pid" ]; then kill -- -"$pid" 2>/dev/null; sleep 2; kill -9 -- -"$pid" 2>/dev/null; fi
+  rm -f "$rec" "${rec%.json}.worker."*.sh; echo "fleet-check: stopped${pid:+ (process group $pid)}; the RUNNING record was removed - a stopped run is not a verdict"; exit 0
+fi
+
+lane=${FLEET_LANE:?FLEET_LANE not set}
+[ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] || { echo "fleet-check: worktree has uncommitted changes; commit first (the verdict is cached per commit tree)" >&2; exit 2; }
+tree=$(git rev-parse 'HEAD^{tree}' 2>/dev/null) || { echo "fleet-check: not in a git worktree" >&2; exit 2; }
+sha=$(git rev-parse --short HEAD); top=$(git rev-parse --show-toplevel)
+scope_contract_for "$top"
+rec="$C/$tree${FAST:+.fast}.json"
+cov_script="$FLEET_DIR/remote/check-coverage.py"
+
+CHECK_CMD=${CHECK_CMD:-}; CHECK_TIMEOUT=${CHECK_TIMEOUT:-5400}
+# fleet-5h8w: the config path was hardcoded to $HOME, so a runner that EXTRACTS a section of the test
+# suite - which inherits the real HOME - wrote the VM's actual gate config. On 2026-10-12 at 03:34 that
+# left ~/.fleet/check.conf holding CHECK_FAST_CMD="echo gate-ran" and no CHECK_CMD: every full gate
+# exited 2 and every fast gate cached a GREEN having run nothing. FLEET_CHECK_CONF lets a caller point
+# the config somewhere it owns; the suite sets it to its own $ROOT, so the path stops being
+# $HOME-derived and cannot be reached by accident from a clone or an extracted section.
+if [ -n "$FAST" ]; then
+  # no fast command configured: say so rather than silently running the full suite
+  [ -n "${CHECK_FAST_CMD:-}" ] || { echo "fleet-check --fast: no CHECK_FAST_CMD in ~/.fleet/check.conf for this project; run the focused tests for your change in the foreground instead" >&2; exit 2; }
+  CHECK_CMD=$CHECK_FAST_CMD; CHECK_TIMEOUT=${CHECK_FAST_TIMEOUT:-1800}
+fi
+if [ -z "$CHECK_CMD" ]; then
+  if [ -f "$top/deno.json" ] && jq -e '.tasks.check' "$top/deno.json" >/dev/null 2>&1; then CHECK_CMD="deno task check"
+  elif [ -f "$top/package.json" ] && jq -e '.scripts.test' "$top/package.json" >/dev/null 2>&1; then
+    CHECK_CMD="npm test"; jq -e '.scripts.build' "$top/package.json" >/dev/null 2>&1 && CHECK_CMD="npm run build && npm test"
+  else echo "fleet-check: no CHECK_CMD in ~/.fleet/check.conf and nothing to auto-detect; ask coord to set it" >&2; exit 2; fi
+fi
+
+state() { [ -f "$rec" ] && jq -r '.state' "$rec" 2>/dev/null || echo NONE; }
+
+# fleet-6y3q: refuse a missing target ONLY for a bare single-line `bash|sh <literal
+# path>` or a missing path-like command head. All other forms proceed UNEVALUATED,
+# including `echo x && bash tools/missing.sh`, flags, newlines and dynamic paths.
+# This catches the observed global-config install (bash tools/full-gate.sh) before
+# cache/dispatch, not every exit-127 or a wrong-but-runnable foreign suite (fleet-76ge).
+# --status and --stop have already exited and remain usable with a broken config.
+if ! python3 "$FLEET_DIR/remote/check-command.py" "$top" "$CHECK_CMD"; then
+  echo "fleet-check: config ${CHECK_CONF:-<auto-detected>} cannot gate $top; no cached verdict served and no new verdict recorded" >&2
+  exit 2
+fi
+exec 9>"$C/$tree.lock"; flock 9
+case $(state) in
+  PASS) if [ "$(jq -r .cmd "$rec")" = "$CHECK_CMD" ]; then
+          # fleet-8pqa: a cached PASS is a verdict for the TREE it was produced against, so ask the artifact
+          # before serving it (see record_identity). On a mismatch the gate runs instead of being skipped.
+          record_identity "$rec" "$tree" "$GATE_KIND"
+          if [ -n "$rec_state" ]; then
+            echo "fleet-check: NOT serving the cached PASS: $rec_reason - running the gate instead"
+          else
+          cov_info=""
+          if [ -n "$FAST" ]; then
+            # fleet-265v (review P2): in the RECORD, `.coverage` is the whole extraction OBJECT, not the
+            # state string - the state lives at `.coverage.coverage`, and `changed`/`unknown_reason` are
+            # inside it too (only suites/unmapped/omitted are copied to the top level). Reading them from
+            # the top level made cov_state the serialized object, so it never equalled "UNKNOWN" and a
+            # cached UNKNOWN silently degraded to the indeterminate fallback - a state that existed in the
+            # code but not in the artifact the merger and every later reader sees.
+            cov_state=$(jq -r '(.coverage.coverage // "KNOWN")' "$rec" 2>/dev/null || echo KNOWN)
+            num_changed=$(jq -r '(.coverage.changed // []) | length' "$rec" 2>/dev/null || echo 0)
+            num_unmapped=$(jq -r '.unmapped | length // 0' "$rec" 2>/dev/null || echo 0)
+            num_omitted=$(jq -r '.omitted | length // 0' "$rec" 2>/dev/null || echo 0)
+            num_suites=$(jq -r '.suites | length // 0' "$rec" 2>/dev/null || echo 0)
+            is_indeterminate=$(jq -r '.coverage.indeterminate // false' "$rec" 2>/dev/null || echo false)
+            omitted_info=$(jq -r '.omitted | if length > 0 then " (omitted: " + join(", ") + ")" else "" end' "$rec" 2>/dev/null || echo "")
+            if [ "$cov_state" = "UNKNOWN" ]; then
+              # byte-identical to the fresh path's note (fleet-265v): one string, two paths
+              cov_info=" [coverage UNKNOWN: $(jq -r '.coverage.unknown_reason // "not determinable from the gate log"' "$rec" 2>/dev/null || echo "not determinable from the gate log") - $num_changed changed file(s) NOT demonstrated to be exercised]"
+            elif [ "$num_unmapped" -gt 0 ] || [ "$num_omitted" -gt 0 ]; then
+              unm_str=$(jq -r '.unmapped | if length > 0 then join(", ") + " unmapped" else "" end' "$rec" 2>/dev/null)
+              cov_info=" Coverage warning: ${unm_str:-files unmapped}$omitted_info."
+            elif [ "$num_suites" -gt 0 ]; then
+              cov_info=" Coverage: ran $num_suites suite(s) ($(jq -r '.suites | join(", ")' "$rec"))."
+            elif [ "$is_indeterminate" = "true" ]; then
+              cov_info=" Coverage: indeterminate (aggregate quiet runner)."
+            fi
+          fi
+          # Render the SAME resolved proof as --status. The raw record may be
+          # pre-policy and have no verdict_source or even no preserved log.
+          source_info=$(jq -r '.verdict_source // "unverified"' <<<"$rec_proof" 2>/dev/null || echo "unverified")
+          source_reason=$(jq -r '.reason // empty' <<<"$rec_proof" 2>/dev/null || true)
+          [ -z "$source_reason" ] || source_info="$source_info ($source_reason)"
+          [ "$(jq -r '.identity_basis // empty' <<<"$rec_proof")" != legacy-live-path ] || cov_info="$cov_info Identity: legacy-live-path (weak; producer checkout must survive)."
+          jq -r --arg cov "$cov_info" --arg source "$source_info" '"fleet-check: PASS (cached) [\($source)] for tree of \(.sha): ran by \(.lane) at \(.at) in \(.secs)s.\($cov) Log: \(.log)"' "$rec"; exit 0
+          fi
+        else
+          echo "fleet-check: cached PASS was for a different command; re-running gate"
+        fi ;;
+  FAIL) if [ -z "${FORCE_RERUN:-}" ] && [ "$(jq -r .cmd "$rec")" = "$CHECK_CMD" ]; then
+          jq -r '"fleet-check: FAIL (cached, exit \(.rc)) for this exact tree: ran by \(.lane) at \(.at). Log: \(.log). Re-running cannot change a deterministic failure: fix and commit. (Flaky or aborted? delete " + input_filename + " or pass --retry.)"' "$rec"; exit 1
+        elif [ -n "${FORCE_RERUN:-}" ]; then
+          echo "fleet-check: previous attempt on this tree recorded state FAIL, but --retry was requested: rotating failed record and re-running"
+        fi ;;
+  RUNNING) if kill -0 "$(jq -r .pid "$rec")" 2>/dev/null; then
+             jq --arg l "$lane" '.waiters += [$l] | .waiters |= unique' "$rec" > "$rec.tmp" && mv "$rec.tmp" "$rec"
+             echo "fleet-check: already running for this tree (started by $(jq -r .lane "$rec")); you'll get a [check] message when it finishes. End your turn."; exit 0
+           fi ;;
+  UNKNOWN) # fleet-opl3: a non-run is not a verdict, and the cached record says why. Fall through to run
+           # the gate again (this is NOT a cached PASS, so it must never exit 0 here).
+           echo "fleet-check: the previous attempt on this tree recorded state UNKNOWN - $(jq -r '.state_reason // "no reason recorded"' "$rec" 2>/dev/null || echo "no reason recorded"): not a verdict, running the gate again (previous record preserved at ${rec}.1)" ;;
+  INCOMPLETE|ABORTED|INTERRUPTED) # An incomplete, aborted, or killed run leaves a record and is NOT a verdict. This branch exists BY
+           # NAME so the guarantee is stated where it is relied on, rather than resting on INTERRUPTED failing
+           # to match any of the branches above - a later edit adding a catch-all would otherwise turn a killed
+           # run into a cache hit, which is exactly how a kept record would block its own retry. It must never
+           # exit 0: run the gate again, exactly as UNKNOWN does.
+           echo "fleet-check: the previous attempt on this tree was INTERRUPTED - $(jq -r '.state_reason // "no reason recorded"' "$rec" 2>/dev/null || echo "no reason recorded"): not a verdict, running the gate again (previous record preserved at ${rec}.1)" ;;
+esac
+
+# WHERE THIS GUARD SITS IS THE FIX, NOT AN ACCIDENT (fleet-51b4, measured 2026-10-14). It used to run
+# before the cached-verdict path, so the SAME TREE answered a different thing depending on WHO asked:
+# the merger got rc 0 `PASS (cached)` on a tree that was already gated, an implementer got rc 2 `the FULL
+# gate is the merger's job` - the identical question, two answers - and `--stop` (a control that starts
+# nothing) was refused as well. A project whose own tests drive the deployed entrypoint saw its suite go
+# RED for implementer lanes and GREEN for the merger's: agents-factory measured it on a pristine worktree
+# on 2026-10-12 and pinned FLEET_LANE as a workaround. So the guard now sits where a RUN would start,
+# below: any lane may reuse a cached verdict, read --status/--history or stop a tree, and only STARTING a
+# full run is refused. Everything above it either validates or reads; nothing above it runs a gate.
+# ONLY THE MERGER RUNS THE FULL GATE (Paul, 2026-10-11: "the merger lanes being way too slow and way
+# too aggressive on the number of reviews and tests"). Measured the same day across the fleet: 915 of 1781
+# full-gate runs came from lanes that are NOT the merger - 54 of the fleet's 110 hours of gate time - and
+# voicebox alone had 166 non-merger full gates on a project whose fast gate is 66 s against a 730 s full
+# gate. Nothing refused them; common.md SAID implementers run --fast, and rules that are only written down
+# get ignored at volume. So it is enforced here, deterministically:
+#   * FLEET_LANE=merger                -> full gate, as its job requires;
+#   * any other lane                   -> REFUSED, with the fast gate named, unless it passes --full;
+#   * no CHECK_FAST_CMD configured     -> allowed (there is nothing else to run) but said out loud, because
+#                                         that is itself a missing-tier defect (fleet-1ojy.7/.9).
+# A refusal writes no verdict record, so it cannot be mistaken for a result.
+if [ -z "$FAST" ] && [ -z "$FORCE_FULL" ] && [ "${FLEET_LANE:-}" != merger ]; then
+  if [ -n "${CHECK_FAST_CMD:-}" ]; then
+    cat >&2 <<EOF
+fleet-check: the FULL gate is the merger's job, not a lane's.
+
+  your lane:  ${FLEET_LANE:-unknown}
+  fast gate:  ${CHECK_FAST_CMD}
+  full gate:  would run \`${CHECK_CMD}\` (~seconds to minutes of the VM's one heavy slot)
+
+Every full run a non-merger lane starts is a landing the merger cannot do: measured 2026-10-11, 915 of
+1781 full-gate runs fleet-wide were non-merger - 54 hours of the fleet's 110 gate hours. Run your focused
+tests in the foreground, or \`fleet-check --fast\`. If you genuinely need the full gate (you are landing),
+say so: \`fleet-check --full\`. Nothing was run and no verdict was recorded.
+EOF
+    exit 2
+  fi
+  echo "fleet-check: no CHECK_FAST_CMD in ~/.fleet/check.conf, so there is no fast tier to run - running the FULL gate. That is a missing-tier defect in this project (fleet-1ojy.7/.9), not a rule for you to enforce; report it if it bites." >&2
+fi
+log="$C/$tree${FAST:+.fast}.log"
+
+prev_attempt_msg=""
+if [ -f "$rec" ]; then
+  prev_st=$(jq -r '.state // empty' "$rec" 2>/dev/null || true)
+  prev_at=$(jq -r '.at // empty' "$rec" 2>/dev/null || true)
+  prev_rc=$(jq -r '.rc // empty' "$rec" 2>/dev/null || true)
+  if [ -n "$prev_st" ]; then
+    prev_attempt_msg="previous attempt on this tree: $prev_st${prev_rc:+ (exit $prev_rc)}${prev_at:+ at $prev_at}"
+  fi
+fi
+
+# fleet-0cxr: rotate existing log and record instead of overwriting, preserving prior attempt evidence
+if [ -f "$log" ] || [ -f "$rec" ]; then
+  for i in 7 6 5 4 3 2 1; do
+    [ -f "$log.$i" ] && mv -f "$log.$i" "$log.$((i+1))" 2>/dev/null || true
+    if [ -f "$rec.$i" ]; then
+      old_prev="$log.$((i+1))"
+      new_prev="$([ $((i + 2)) -le 8 ] && [ -f "$log.$((i+2))" ] && echo "$log.$((i+2))" || echo "")"
+      jq --arg nl "$log.$((i+1))" --arg op "$old_prev" --arg np "$new_prev" \
+        '.log = $nl | if .prev_log then (if $np != "" then .prev_log = $np | if .prev_attempt then .prev_attempt |= sub($op; $np) else . end else del(.prev_log) | if .prev_attempt then .prev_attempt |= sub("(, )?log preserved at .*|previous attempt log on this tree preserved at .*"; "") | if .prev_attempt == "" then del(.prev_attempt) else . end else . end end) else . end' \
+        "$rec.$i" > "$rec.$((i+1)).tmp" 2>/dev/null \
+        && mv -f "$rec.$((i+1)).tmp" "$rec.$((i+1))" || mv -f "$rec.$i" "$rec.$((i+1))"
+      rm -f "$rec.$i"
+    fi
+  done
+  [ -f "$log" ] && mv -f "$log" "$log.1" 2>/dev/null || true
+  if [ -f "$rec" ]; then
+    old_prev="$log.1"
+    new_prev="$([ -f "$log.2" ] && echo "$log.2" || echo "")"
+    jq --arg nl "$log.1" --arg op "$old_prev" --arg np "$new_prev" \
+      '.log = $nl | if .prev_log then (if $np != "" then .prev_log = $np | if .prev_attempt then .prev_attempt |= sub($op; $np) else . end else del(.prev_log) | if .prev_attempt then .prev_attempt |= sub("(, )?log preserved at .*|previous attempt log on this tree preserved at .*"; "") | if .prev_attempt == "" then del(.prev_attempt) else . end else . end end) else . end' \
+      "$rec" > "$rec.1.tmp" 2>/dev/null \
+      && mv -f "$rec.1.tmp" "$rec.1" || mv -f "$rec" "$rec.1"
+    rm -f "$rec"
+  fi
+  if [ -n "$prev_attempt_msg" ]; then
+    [ -f "$log.1" ] && prev_attempt_msg="$prev_attempt_msg, log preserved at $log.1"
+    echo "fleet-check: $prev_attempt_msg"
+  elif [ -f "$log.1" ]; then
+    echo "fleet-check: previous attempt log on this tree preserved at $log.1"
+  fi
+fi
+
+producer_repo_id=$(repo_origin_id "$top" || true)
+jq -nc --arg t "$tree" --arg sha "$sha" --arg l "$lane" --arg c "$CHECK_CMD" --arg log "$log" --arg k "$([ -n "$FAST" ] && echo fast || echo full)" --arg top "$top" --arg producer_id "$producer_repo_id" \
+  --arg prev_log "$([ -f "$log.1" ] && echo "$log.1" || echo "")" \
+  --arg prev_attempt "${prev_attempt_msg:-}" \
+  '{state:"RUNNING",kind:$k,tree:$t,sha:$sha,lane:$l,waiters:[$l],cmd:$c,log:$log,repo:$top,at:(now|todate)} + (if $producer_id != "" then {producer_repo_id:$producer_id,identity_basis:"stamped-origin"} else {identity_basis:"live-path-only-no-supported-origin"} end) + (if $prev_log != "" then {prev_log:$prev_log} else {} end) + (if $prev_attempt != "" then {prev_attempt:$prev_attempt} else {} end)' > "$rec"
+
+# Write worker script via heredoc to eliminate quoting hazards (fleet-5bzu)
+worker_script=$(mktemp "${rec%.json}.worker.XXXXXX.sh" 2>/dev/null || mktemp /tmp/fleet-check-worker.XXXXXX.sh)
+cat << 'WORKER_EOF' > "$worker_script"
+#!/usr/bin/env bash
+exec 9>&- 2>/dev/null || true
+rec=$1; log=$2; dir=$3; t=$4; cmd=$5; tree=$6; sha=$7; fast=$8; cov_script=$9; self=${10:-$0}
+producer_verifier=${11:-}; pass_re=${12:-}; no_work_re=${13:-}; manifest_re=${14:-}; coverage_required=${15:-0}; no_work_policy=${16:-unknown}
+producer_declared="${pass_re}${manifest_re}"
+trap 'rm -f "$self" 2>/dev/null || true' EXIT
+start=$(date +%s)
+worker_run_id="run-$$-${self##*/}"
+digest_start=""       # fleet-arx8: the fingerprint of what the suites could read when the run began
+digest_run=""         # fleet-a2uua: the SAME sample taken inside the heavy slot, right before the suites
+run_dirty=""          # fleet-a2uua: tracked paths dirty at that instant: what they read, not when they queued
+set -m
+job_pid=""
+finished=0
+in_finish=0
+
+# fleet-opl3: is there NO command output after the gate's start marker? Positive content after the LAST
+# marker is the only thing that shows the command produced anything: the marker itself is echoed by the same
+# bash -c that runs the command, so an orphaned worker that dies or is preempted between the two leaves
+# exactly this shape - marker, nothing else - while still writing rc=0. One definition, read by both the
+# rc=7 INCONCLUSIVE path and the fleet-opl3 UNKNOWN rule, so the two can never drift apart.
+log_after_marker_empty() {
+  ! awk "/^=== fleet-check gate started/ { active=1; found=0; next } active && /[^[:space:]]/ { found=1 } END { exit (found ? 0 : 1) }" "$log" 2>/dev/null
+}
+
+
+# ---------------------------------------------------------------------------
+# agents-0r1c, THIRD SHAPE: DO NOT REFUSE ON A PREDICTION - DIAGNOSE AFTER THE FAILURE.
+# (Ruling by coord, 2026-10-14T00:45Z, after three rounds of the previous guard failed in review. This file
+# does not call the in-repo reader at all, so it is the load-bearing half for a deployed VM. The guard that
+# used to live here refused the command BEFORE running it, on a parse of the shell command line, and review
+# broke that parse four times: it missed `bash ./tools/fast-gate.sh`; it refused an output redirection (`bash
+# tools/fast-gate.sh > logs/result.log`), refused `deno test` (deno's SUBCOMMAND read as a script path) and
+# refused `timeout -k 30 60s` (the wrapper's own option argument read as a command word). Every round was a
+# narrower parse and every round it was wrong about a construct it had not anticipated. A FALSE REFUSAL BREAKS
+# A WORKING GATE; a MISS only fails to explain a 127 that was going to happen anyway.)
+#
+# So nothing is refused here any more. The gate runs the command, and IF AND ONLY IF that command has already
+# failed by itself with a command-not-found exit does this name what is actually known: the config's own
+# '# Project:' stamp (who installed it - written by the installer since agents-ia3p), the tokens the command
+# names that do not resolve here, and the one-line repair. An observed fact cannot false-refuse anything,
+# because it speaks only after the failure. It does NOT change the verdict: a 127 is still the failure it is.
+#
+# THIS IS DEFINED INSIDE THE WORKER HEREDOC, and that is not an accident of layout: the worker is a generated
+# self-contained script whose stdout and stderr both go to /dev/null (see the setsid line that starts it), so
+# a diagnostic printed to stderr reaches nobody. The note is appended to $log instead - the log is what the
+# record embeds, what is preserved for a reviewer, and what the [check] notification quotes.
+_fc_command_tokens() {
+  # stdin: a command string. stdout: the first word, plus every word containing a slash. DELIBERATELY DUMB -
+  # it decides nothing, so a wrong name can only make an explanation of an already-observed failure less
+  # precise. No wrappers, no interpreter rules, no flag semantics: those were the three sources of the false
+  # refusals above, and none of them is needed to explain a 127.
+  awk '
+    {
+      n = split($0, w, /[ \t]+/)
+      first = ""
+      for (i = 1; i <= n; i++) {
+        t = w[i]
+        gsub(/^["\047]+/, "", t); gsub(/["\047]+$/, "", t)
+        if (t == "") continue
+        if (first == "") first = t
+        if (t ~ /\//) print t
+      }
+      if (first !~ /\//) print first
+    }'
+}
+_fc_provenance() { [ -r "$1" ] || return 0; grep -m1 -E '^# Project: ' "$1" 2>/dev/null | sed -E 's/^# Project: //' || true; }
+_fc_explain_failure() {   # $1 = observed exit code, $2 = the command, $3 = the config file, $4 = the worktree
+  local rc="${1:-}" cmd="${2:-}" conf="${3:-}" top="${4:-}" tok missing="" who prov
+  case "$rc" in 126|127) ;; *) return 0 ;; esac      # 127 command not found, 126 found but not executable
+  [ -n "$cmd" ] || return 0
+  for tok in $(printf '%s\n' "$cmd" | _fc_command_tokens | sort -u); do
+    tok="${tok#./}"
+    case "$tok" in
+      ".") continue ;;
+      /*)  [ -e "$tok" ]        || missing="${missing}${missing:+, }$tok" ;;
+      */*) [ -e "$top/$tok" ]   || missing="${missing}${missing:+, }$tok" ;;
+      *)   command -v "$tok" >/dev/null 2>&1 || missing="${missing}${missing:+, }$tok (not on PATH)" ;;
+    esac
+  done
+  who="carries no 'Project:' stamp"; prov="$(_fc_provenance "$conf")"
+  [ -n "$prov" ] && who="was installed by $prov"
+  if [ -n "$missing" ]; then
+    printf 'NOTE (agents-0r1c): this run exited %s and %s %s - it names [%s], which do not resolve in %s. That is what a foreign config looks like from here (a missing path reads as a MISSING TOOL). Repair: give this repo its own config (bash tools/check-cmd.sh --install writes $HOME/.fleet/<repo>-check.conf) and point the gate at it with FLEET_CHECK_CONF, or re-install the host-wide file from the repo that should own it.\n' \
+      "$rc" "${conf:-the config}" "$who" "$missing" "${top:-this worktree}"
+  else
+    printf 'NOTE (agents-0r1c): this run exited %s and %s %s, but every token it names DOES resolve in %s - so the %s came from another cause and must not be blamed on the config.\n' \
+      "$rc" "${conf:-the config}" "$who" "${top:-this worktree}" "$rc"
+  fi
+}
+
+finish() {
+  [ "${finished:-0}" -eq 1 ] && return 0
+  [ "${in_finish:-0}" -eq 1 ] && return 0
+  in_finish=1
+  trap '' TERM
+  local rc=$1
+  local secs=$(( $(date +%s) - start ))
+  # split queue wait from run time (2026-10-08: "35 min gates" were ~15 min of gate + ~20 min waiting for the slot)
+  # fleet-d2ny: the wait/run split is DERIVED from the log, so it has to be able to say "I cannot tell" rather
+  # than defaulting to 0. A gate that waited 20 minutes for the heavy slot and one that started instantly are
+  # otherwise IDENTICAL in the record, and 0 reads as a measurement instead of as missing evidence. There are
+  # two ways this derivation can fail and both were silent: no "gate started" marker in the log at all (a
+  # stream that never reached us - the shape agents-factory reports in agents-6jmx), and a marker whose clock
+  # this shell cannot read (the old "|| echo 0" made that epoch 0, i.e. a run of 56 years, clamped to 0). The
+  # wait is now recorded as UNKNOWN in both cases instead of as 0.
+  local gs gs_epoch run wait_s wait_unknown=0
+  gs=$(grep -o "gate started [0-9:]*" "$log" 2>/dev/null | tail -1 | cut -d" " -f3)
+  # The marker is written with `date -u +%T`, so it is read back as UTC - not in the host timezone, which is
+  # only coincidentally UTC on fleet VMs. It also carries no date, so a gate that started before midnight
+  # parses as ~86400s in the FUTURE. Normalise that ONCE here, before `run` or the wait below can read it:
+  # the wait is now derived from gs_epoch directly, so the old `run<0` correction alone no longer covers it
+  # (fleet-cph0 review: an unadjusted gs_epoch yielded wait_s=86395). Ported onto the heredoc worker in the
+  # fleet-5bzu rebase (fleet-j7ck-era main d56128e) so the redesign does not drop the landed semantics.
+  gs_epoch=$(TZ=UTC date -d "$gs" +%s 2>/dev/null) || gs_epoch=""
+  if [ -n "$gs" ] && [ -n "$gs_epoch" ]; then
+    [ $(( $(date +%s) - gs_epoch )) -lt 0 ] && gs_epoch=$(( gs_epoch - 86400 ))
+    run=$(( $(date +%s) - gs_epoch )); [ $run -lt 0 ] && run=$(( run + 86400 ))
+    # fleet-cph0: the queue wait is measured from ready_ns - stamped immediately before the slot is first
+    # contended for - NOT as secs-run. secs is taken at the top of this worker, before `cd` and before
+    # fleet-deps, so secs-run credited DEPENDENCY SETUP to the QUEUE: an unwaited gate read wait_s=1 as soon
+    # as the preamble crossed a second boundary (reproduced: fleet-deps 0.4s -> wait_s=1, and real fleet-deps
+    # crosses that under load). Nanoseconds with truncation toward zero, because the "gate started" marker is
+    # second-resolution: a genuine sub-second gap must read 0, not 1.
+    if [ -n "${ready_ns:-}" ] && [ "${ready_ns:-0}" -gt 0 ] 2>/dev/null; then
+      wait_s=$(( ( gs_epoch * 1000000000 - ready_ns ) / 1000000000 )); [ $wait_s -lt 0 ] && wait_s=0
+    else
+      wait_s=$(( secs - run )); [ $wait_s -lt 0 ] && wait_s=0
+    fi
+  else
+    run=$secs; wait_s=0; wait_unknown=1
+  fi
+  # null, not 0: a consumer must not be able to read "no wait" out of evidence that never arrived.
+  local wait_json="$wait_s"; [ "$wait_unknown" -eq 1 ] && wait_json="null"
+  # Only a gate that STARTED and ended with an ordinary failure is a FAIL. Never started (no slot, no deps,
+  # rc 254), killed by a bound or signal, could not execute, or a runner timeout surfaced as exit 1: not a
+  # verdict, not cached (fleet-fpm, fleet-efk).
+  local st
+  case $rc in 0) st=PASS;; 124|137|143|126|127|254|255) st=KILLED;; *) st=FAIL;; esac
+  grep -q "^=== fleet-check gate started" "$log" 2>/dev/null || st=KILLED
+  # fleet-opl3: A PASS FILED OVER AN EMPTY LOG IS NOT A PASS. The start marker is echoed by the same
+  # bash -c that runs the command, so a marker with NOTHING after it means the record carries no evidence
+  # that the command produced anything at all. An orphaned worker (setsid - by design, so a queued job is
+  # not killed by an unrelated parent's death) can outlive the parent that asked for the gate, take the
+  # slot later, print the marker and write rc=0 with no output; every later reader then sees a record
+  # indistinguishable from a suite that ran and passed - and bin/fleet-land-message reads state=PASS as a
+  # gate verdict for the tree it is landing. run_s=0 CORRELATES but is NOT the detector: a genuinely fast
+  # suite also lands under a second (the correct control for the orphan recipe recorded secs=1 WITH
+  # output). The emptiness of the log after the marker is the signal and it needs no guesswork.
+  # THE TRADE, STATED OUT LOUD: a command that legitimately prints nothing now reads UNKNOWN instead of
+  # PASS. That is the correct direction - 'I cannot see that anything ran' must never be filed as a pass,
+  # and the reason is named in the record so it cannot be mistaken for a failure.
+  local state_reason=""
+  if log_after_marker_empty; then
+    case $st in
+      PASS) st=UNKNOWN; state_reason="the log carries no command output after its start marker, so nothing shows the command ran (an interrupted or orphaned worker)" ;;
+      KILLED) state_reason="the log carries no command output after its start marker" ;;
+    esac
+  fi
+  [ "$st" = FAIL ] && grep -qiE "timed out after|timeout of [0-9]+ ?m?s exceeded|exceeded (the )?(time|timeout)|ETIMEDOUT|killed by (the )?bound" <<<"$(tail -c 4000 "$log" 2>/dev/null)" && st=KILLED
+  if [ "$st" = FAIL ] && grep -qiE "aborted before parallel phase|serial phase failed; parallel phase skipped|phase not entered, skipped=|ABORTED: incomplete suite run" <<<"$(tail -c 8000 "$log" 2>/dev/null)"; then
+    st=INCOMPLETE
+    state_reason="gate run aborted prematurely before completing all test phases"
+  fi
+
+  # fleet-w8mx: only cache a FAIL when the process exited normally AND the worktree/cwd still existed at exit.
+  # A run from a vanished worktree or exiting rc 7 without valid output is INCONCLUSIVE (not a real verdict).
+  if ! [ -d "$dir" ] || [ "${cd_failed:-0}" -eq 1 ] || { [ "$rc" -eq 7 ] && log_after_marker_empty; }; then
+    st=INCONCLUSIVE
+  fi
+
+  # fleet-r33z: keep the fallback, and stop hiding the failure. The extraction used to run with its stderr
+  # sent to /dev/null and a non-zero exit turned into a valid-looking empty object, so "ran and found
+  # nothing" and "did not run" produced the same record - which is why the fleet-4hct investigation could not
+  # tell an empty log from a wrong one. The coverage is now read from the FILE the extraction writes and
+  # validated as exactly one JSON entity that is an object, because four review rounds each found a way for
+  # the old shell-variable-and-a-filter shape to accept the wrong thing: non-JSON stdout, any valid JSON, a
+  # value too large for argv, and a stream whose first entity was not the object. cov_ok is the flag the two
+  # consumers below read, and it carries the meaning the old comparison against an empty object carried.
+  local cov_attempted=0 cov_rc=0 cov_bytes=-1 cov_err="" cov_ok=0 cov_out=""
+  # fleet-opl3: a UNKNOWN run still gets the coverage read, so the record names the changed files that were
+  # NOT demonstrated to be exercised rather than leaving the reader with only the state.
+  if [ -n "$fast" ] && [ -f "$cov_script" ] && { [ "$st" = PASS ] || [ "$st" = FAIL ] || [ "$st" = UNKNOWN ]; }; then
+    cov_attempted=1
+    cov_bytes=$(wc -c < "$log" 2>/dev/null | tr -d " ")
+    case "${cov_bytes:-}" in ""|*[!0-9]*) cov_bytes=-1 ;; esac
+    cov_out="$rec.covout.$$"
+    cov_err=$(python3 "$cov_script" "$log" "$dir" "$sha" "$cmd" 2>&1 >"$cov_out"); cov_rc=$?
+    if [ "$cov_rc" -ne 0 ]; then
+      [ -z "$cov_err" ] && cov_err=$(tail -c 400 "$cov_out" 2>/dev/null | tr "\n" " ")
+    elif jq -e -s "length == 1 and (.[0] | type == \"object\")" "$cov_out" >/dev/null 2>&1; then
+      cov_ok=1
+    else
+      cov_err="the extraction output was not a JSON object: $(tail -c 200 "$cov_out" 2>/dev/null | tr "\n" " ")"
+    fi
+    cov_err=$(printf "%s" "$cov_err" | tail -c 400 | tr "\n" " ")
+  fi
+
+  local producer_proof='{}' producer_state="" coverage_state=""
+  if [ -n "$fast" ] && [ "$st" = PASS ]; then
+    if [ -n "$producer_declared" ]; then
+      producer_proof=$(python3 "$producer_verifier" log "$log" "$pass_re" "$no_work_re" "$manifest_re" --no-work-policy "$no_work_policy" 2>/dev/null || echo '{}')
+      producer_state=$(jq -r '.state // "UNKNOWN"' <<<"$producer_proof" 2>/dev/null || echo UNKNOWN)
+      producer_kind=$(jq -r '.producer_kind // empty' <<<"$producer_proof" 2>/dev/null || true)
+      if [ "$coverage_required" = 1 ] && [ "$producer_kind" != no-work-exempt ]; then
+        [ "$cov_ok" = 1 ] && coverage_state=$(jq -r '.coverage // empty' "$cov_out" 2>/dev/null || true)
+        case "$cov_ok:$coverage_state" in 1:KNOWN|1:PARTIAL|1:NONE) ;; *) producer_state=UNKNOWN ;; esac
+      fi
+      if [ "$producer_state" != PASS ]; then
+        st=UNKNOWN
+        state_reason=$(jq -r '.reason // "producer verdict could not be verified"' <<<"$producer_proof" 2>/dev/null || echo "producer verdict could not be verified")
+        if [ "$coverage_required" = 1 ] && [ "$producer_kind" != no-work-exempt ]; then
+          case "$cov_ok:$coverage_state" in 1:KNOWN|1:PARTIAL|1:NONE) ;; *) state_reason="declared fast gate requires recognized coverage" ;; esac
+        fi
+      fi
+    else
+      state_reason="no producer contract declared; PASS implied from rc and output"
+    fi
+  fi
+  # agents-0r1c, third shape: THE DIAGNOSTIC RUNS AFTER THE FAILURE, NEVER INSTEAD OF IT. $rc is what this
+  # worker just OBSERVED, so a command-not-found exit is evidence, not a prediction. It cannot change the
+  # verdict (the 127 stands as the failure it is) and it says nothing about any other exit code. The note goes
+  # to $log rather than to stderr, because this worker's stdout and stderr both go to /dev/null; appending it
+  # HERE - after the state has been derived and after the coverage extraction has read the log, but BEFORE the
+  # tail is captured - is what puts it in the record's tail and in the [check] notification exactly once.
+  local _fc_config_note=""
+  case "$rc" in
+    126|127) _fc_config_note="$(_fc_explain_failure "$rc" "${cmd:-}" "${CHECK_CONF:-${FLEET_CHECK_CONF:-$HOME/.fleet/check.conf}}" "$dir")" ;;
+  esac
+  [ -n "$_fc_config_note" ] && printf '%s\n' "$_fc_config_note" >> "$log" 2>/dev/null
+
+  local tail
+  if [ "$st" = FAIL ]; then
+    local fail_lines
+    fail_lines=$(grep -E -i "(\bFAIL\b|^[[:space:]]*(FAILED\b|FAILURE\b|BAD:|not ok\b)|✖|✕|\bAssertionError\b|\bError:|\bTraceback \(most recent call last\):)" "$log" 2>/dev/null \
+      | sed "s/\x1b\[[0-9;]*m//g" | cut -c 1-300 | head -n 30 | head -c 3000 || true)
+    local last_tail
+    last_tail=$(tail -c 1200 "$log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g")
+    local first_fail
+    first_fail=$(head -n 1 <<<"$fail_lines")
+    if [ -n "$fail_lines" ] && [ -n "$first_fail" ] && ! grep -Fq "$first_fail" <<<"$last_tail"; then
+      tail="FAILURES:
+$fail_lines
+
+TAIL:
+$last_tail"
+    else
+      tail="$last_tail"
+    fi
+  else
+    tail=$(tail -c 1200 "$log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g")
+  fi
+
+  [ -f "$rec" ] || { rm -f "$cov_out"; return 0; }
+  exec 9>"${rec%.json}.lock"; flock -w 5 9 || true
+
+  local note=""
+  # fleet-1n2q3: "nothing cached" was accurate while the KILLED record was deleted; now the record is KEPT as
+  # INTERRUPTED, so the message says which fact the reader is looking at. The notification still names the
+  # event by the classifier's word (KILLED) - a kill is what happened - while the RECORD's state is
+  # INTERRUPTED, and the record carries .interrupted_from=KILLED so the two can never be read as two
+  # different events. (The neighbouring UNKNOWN line says "nothing cached" about a record that is preserved
+  # too; that inaccuracy predates this change, so it is reported on the bead rather than edited here.)
+  [ "$st" = KILLED ] && note=" - NOT a verdict (never started, bound/timeout or signal): no verdict cached, and the record is KEPT as INTERRUPTED rather than deleted - run fleet-check again"
+  [ "$st" = UNKNOWN ] && note=" - NOT a verdict (${state_reason:-no reason recorded}): nothing cached, run fleet-check again"
+  [ "$st" = INCONCLUSIVE ] && note=" - NOT a verdict (worktree vanished or inconclusive exit): not cached, run fleet-check again"
+  local cov_note=""
+  local num_suites=0 num_unmapped=0 num_omitted=0 is_indeterminate=false
+  local unmapped_list="" suites_list="" omitted_list=""
+  if [ "$cov_ok" = 1 ]; then
+    num_suites=$(jq -r '(.suites // []) | length' "$cov_out" 2>/dev/null || echo 0)
+    num_unmapped=$(jq -r '(.unmapped // []) | length' "$cov_out" 2>/dev/null || echo 0)
+    num_omitted=$(jq -r '(.omitted // []) | length' "$cov_out" 2>/dev/null || echo 0)
+    is_indeterminate=$(jq -r '(.indeterminate // false)' "$cov_out" 2>/dev/null || echo false)
+    unmapped_list=$(jq -r '.unmapped | join(", ")' "$cov_out" 2>/dev/null)
+    suites_list=$(jq -r '.suites | join(", ")' "$cov_out" 2>/dev/null)
+    omitted_list=$(jq -r '.omitted | join(", ")' "$cov_out" 2>/dev/null)
+  fi
+  local cov_state="" num_changed=0 unknown_reason=""
+  if [ "$cov_ok" = 1 ]; then
+    cov_state=$(jq -r '(.coverage // "KNOWN")' "$cov_out" 2>/dev/null || echo KNOWN)
+    num_changed=$(jq -r '(.changed // []) | length' "$cov_out" 2>/dev/null || echo 0)
+    unknown_reason=$(jq -r '(.unknown_reason // "")' "$cov_out" 2>/dev/null || echo "")
+  fi
+  if [ "$cov_state" = "UNKNOWN" ]; then
+    # fleet-agch: an absence of evidence is reported as UNKNOWN, never as an unmapped list. The note
+    # names the reason and says the changed files were not demonstrated, rather than implying zero coverage.
+    cov_note=" [coverage UNKNOWN: ${unknown_reason:-not determinable from the gate log} - $num_changed changed file(s) NOT demonstrated to be exercised]"
+  elif [ "$num_unmapped" -gt 0 ] || [ "$num_omitted" -gt 0 ]; then
+    cov_note=" [COVERAGE WARNING: $num_unmapped unmapped changed file(s): $unmapped_list${omitted_list:+ (omitted: $omitted_list)}${suites_list:+ (ran $num_suites suite(s): $suites_list)}]"
+  elif [ "$num_suites" -gt 0 ]; then
+    cov_note=" [coverage: ran $num_suites suite(s): $suites_list]"
+  elif [ "$is_indeterminate" = "true" ]; then
+    cov_note=" [coverage: indeterminate (aggregate quiet runner)]"
+  fi
+  local prev_log_note=""
+  local prev_att
+  prev_att=$(jq -r ".prev_attempt // empty" "$rec" 2>/dev/null || true)
+  if [ -n "$prev_att" ]; then
+    prev_log_note=" ($prev_att)"
+  fi
+  # fleet-d2ny: an unknown wait is reported as unknown. Saying "after 0s waiting" when the log carries no
+  # readable start marker is the record claiming a measurement it does not have.
+  local timing="ran ${run}s after ${wait_s}s waiting for the heavy slot"
+  [ "$wait_unknown" -eq 1 ] && timing="spanned ${secs}s; queue wait UNKNOWN (no readable \"gate started\" marker in the log - this is NOT 0s)"
+
+  local wu_bool=false; [ "$wait_unknown" -eq 1 ] && wu_bool=true
+
+  # fleet-arx8: THE VERDICT IS A PROPERTY OF THE TREE (see the header), so if the worktree's tree changed
+  # WHILE the suites ran, they did not exercise the tree this record names and the verdict describes neither.
+  # Measured on a real gate (0c15c7f, tree d233b957): the five-branch union was rebuilt in the very worktree
+  # the gate ran in - checkout 07:06:25, merges 07:06:27/29/31/34/37, the gate's own 'at' 07:06:37 - and a
+  # suite that derives its root from BASH_SOURCE read the half-merged checkout and logged FAIL for a check
+  # that PASSES on the recorded tree. Recorded as STALE rather than PASS or FAIL: the cure is to re-run
+  # against a settled tree, and reporting a wrong failure as a failure is how a wrong failure recruits work.
+  # fleet-1n2q3 / fleet-28fzw PRECEDENCE, AND IT IS A RULE RATHER THAN A MERGE: ONLY A PASS CAN BE DEMOTED.
+  # main's classifier may already have decided this run: KILLED -> INTERRUPTED (carrying interrupted_from, cause
+  # and interrupted_at) or INCONCLUSIVE for an rc-7/vanished worktree. Those states are ALREADY not-a-verdict,
+  # which is exactly what this ladder's demotion exists to express, so the ladder must not overwrite them.
+  # Measured on 1792d40, which ran the ladder unconditionally: a signal-ended run lost its lineage fields and the
+  # vanished-worktree case recorded NOTHING (tests 6b/6b3-6b6/6c/6d/6g/9g). The ladder stays exactly as it is for a
+  # PASS, where it is the guard against certifying bytes nobody read.
+  # fleet-jfxov (rev-comp, P1) - THE GUARD MUST NOT BE PASS-ONLY. The first version of this rule ran the ladder
+  # only for PASS, which fixed the overwrite of main's KILLED/INTERRUPTED records but ALSO skipped the ladder on an
+  # ordinary FAIL: a test that failed while the tree was mutated mid-run then kept a cached FAIL for the commit
+  # sha, i.e. it certified a FAILED verdict for bytes the run never read - the same class of false claim the
+  # ladder exists to prevent, in the other direction. The original ladder demoted FAIL too, and it must.
+  #
+  # So the rule is stated as what it is: the ladder runs for any state that IS a completion verdict and is skipped
+  # only for the states main's classifier has already declared not-a-verdict.
+  if [ "$st" != KILLED ] && [ "$st" != INTERRUPTED ] && [ "$st" != INCONCLUSIVE ]; then
+  local tree_after digest_end
+  tree_after=$(git -C "$dir" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")
+  digest_end=$(cd "$dir" 2>/dev/null && worktree_digest 2>/dev/null || echo "")
+  if [ -n "$tree_after" ] && [ "$tree_after" != "$tree" ]; then
+    st=STALE
+    state_reason="the worktree's tree changed DURING the run (expected ${tree}, now ${tree_after}), so the suites did not exercise the tree this record names; re-run against a settled tree"
+  elif [ -n "${run_dirty:-}" ] && [ "$run_dirty" -gt 0 ]; then
+    st=STALE
+    state_reason="the worktree was ALREADY DIRTY (${run_dirty} tracked path(s), HEAD^{tree} is still ${tree}) when the suites were invoked, so they read bytes this tree does not describe; commit or revert and re-run"
+  elif [ "${digest_run+set}" = set ] && [ -z "${digest_run:-}" ]; then
+    # fleet-7qqab: AN ABSENT SAMPLE MUST NOT PRODUCE A VERDICT. This used to warn in the log and then let the
+    # verdict stand on the weaker pre-queue comparison, which made the DEGRADED instrument the PERMISSIVE one
+    # while a wrong-but-present sample failed closed: (i) empty sample with agreeing start/end read PASS plus a
+    # warning, and (ii) empty sample with empty start read PASS silently. A warning in a log is not a state -
+    # a reader looks at .state. An UNSET variable is a different fact from one that is SET AND EMPTY: unset
+    # means the ladder was extracted and run on its own (the stale-ladder arm does exactly that, and it is not
+    # a gate run), so that case keeps the legacy comparison at the bottom of this ladder.
+    st=STALE
+    state_reason="the in-slot witness sample was NOT TAKEN (digest_run is empty), so nothing certifies which bytes the suites read; this run is not a verdict - re-run (fleet-7qqab)"
+  elif [ -n "${digest_run:-}" ] && [ -n "${digest_start:-}" ] && [ "$digest_run" != "$digest_start" ]; then
+    # fleet-wclc2: THE FIFTH WINDOW - CHANGED BEFORE THE RUN IN A WAY THE DIRTY CHECK CANNOT SEE. The in-slot
+    # sample was compared only against the END sample, and "was the tree dirty when the suites were invoked" is
+    # index-backed porcelain, which by design cannot see a path marked assume-unchanged or skip-worktree. So a
+    # pre-slot content change on such a path gave run_dirty=0 and digest_run==digest_end, and the record said
+    # PASS for a tree whose bytes differed when the suites read them (measured on the composition tip, tree
+    # f0cff5db, before this branch: porcelain empty, `git diff HEAD` empty, bytes at invocation 'malicious',
+    # state PASS, and the start/in-slot samples 67f5b02ebaca0b91 vs a928879128d64b95). Comparing the START
+    # sample with the in-slot one catches that window WITHOUT re-introducing the false STALE this bead's
+    # predecessor removed, because this witness is content-addressed: a write that is reverted, or that
+    # rewrites identical bytes, leaves the two samples EQUAL, and only real content difference moves them.
+    st=STALE
+    state_reason="the worktree's CONTENT changed between this check being queued and the suites starting (${digest_start} -> ${digest_run}), so they read bytes this tree does not describe; commit or revert and re-run. Index-backed checks cannot see every such change (assume-unchanged, skip-worktree), which is why the two witness samples are compared rather than porcelain trusted (fleet-wclc2)"
+  elif [ -n "${digest_run:-}" ] && [ -n "${digest_end:-}" ] && [ "$digest_end" != "$digest_run" ]; then
+    st=STALE
+    state_reason="the worktree's CONTENT changed WHILE THE SUITES WERE RUNNING (sampled immediately before and after them; HEAD^{tree} is still ${tree}), so the verdict describes neither state; re-run on a settled worktree"
+  elif [ -n "${digest_end:-}" ] && [ -n "${digest_start:-}" ] && [ "$digest_end" != "$digest_start" ]; then
+    st=STALE
+    state_reason="the worktree's CONTENT changed during the run without a commit (HEAD^{tree} is still ${tree}), so the suites read bytes that tree does not describe; re-run on a settled worktree (legacy: the ladder ran without an in-slot witness at all)"
+  fi
+
+  # fleet-sohq: A GATE THAT SAYS 'PASS' WHEN IT MEANS 'UNCHANGED IN THESE RESPECTS' IS THE FALSE-GREEN
+  # GENERATOR THIS BRANCH EXISTS TO REMOVE. This is carried into the record and the brief, so a consumer cannot
+  # read a PASS as an unqualified claim. It is a LOCAL on purpose: finish() is extracted and run in isolation by
+  # an arm, and a dependency on anything outside the fragment is the defect that family of beads keeps finding.
+  # fleet-c050: .witnessed IS PUBLISHED WITH THE TERMINAL STATE, IN THE SAME ATOMIC WRITE. It used to be
+  # written only AFTER the notification POST below (curl -m 20, so up to 20s later under load), which meant a
+  # reader that stopped polling at `state != RUNNING` - exactly what tests/fleet-check-tree-stability.test.sh
+  # does with arm 7, and what a lane waiting on a gate does - could read a FINAL verdict whose .witnessed was
+  # not yet published, and report a failure about the machine's speed rather than about the tree. A record must
+  # not be readable in a terminal state that does not yet describe the run it names. .done stays after the POST
+  # because .done is the NOTIFICATION marker (fleet-wq10, fleet-nrrt) while .witnessed describes the RUN.
+  # agents-bp6m: THE SCOPE NAMES THE BOUND, because a PASS whose scope is silent about a known floor is the
+  # false-green shape this file already guards elsewhere. The last clause is the price of witnessing CONTENT: the
+  # start and end readings agree whenever the bytes are identical, so a write fully reverted inside the run is
+  # outside this witness - a reader that needs that must not read PASS as "nothing was ever written".
+  local witnessed="commit tree; the CONTENT of every tracked path in the working tree, read through symlinks so a target outside the repo is witnessed; git diff HEAD (index-mediated, so the content pass is what sees an assume-unchanged path). NOT witnessed: untracked files, anything the gate's own command touches outside the repository, or a write that is FULLY REVERTED before the run stops (start and end content being identical is the whole test, so a round trip inside the run cannot be seen - continuous observation would be needed, not a digest)."
+  fi
+  # Persist final verdict state BEFORE POST so any lane woken immediately sees the final verdict, not RUNNING (fleet-5bzu review P1)
+  if [ "$cov_ok" = 1 ]; then
+    jq --arg st "$st" --arg sreason "$state_reason" --arg witnessed "$witnessed" --argjson proof "$producer_proof" --arg declared "$producer_declared" --argjson rc "$rc" --argjson s "$secs" --slurpfile cov "$cov_out" --arg tail "$tail" --argjson run "$run" --argjson ws "$wait_json" --argjson wu "$wu_bool" \
+      --argjson covatt "$cov_attempted" --argjson covrc "$cov_rc" --argjson covbytes "$cov_bytes" --arg coverr "$cov_err" \
+      '.state=$st | .witnessed=$witnessed | .state_reason=$sreason | if .kind == "fast" then .verdict_policy=1 | .verdict_source=(if $st != "PASS" then "unverified" elif $declared == "" then "implied-from-rc-so-output" elif $proof.producer_kind == "no-work-exempt" then "producer-no-work-exempt" elif $proof.producer_kind == "manifest" then "producer-manifest" else "producer-line" end) | .verdict_log=.log | if $st == "PASS" and $declared != "" then .pass_contract=$proof.pass_contract | .producer_line=$proof.producer_line | if $proof.escalation then .producer_escalation=$proof.escalation else . end else . end else . end | .rc=$rc | .secs=$s | .run_s=$run | .wait_s=$ws | .wait_unknown=$wu | .coverage_verified=($cov[0].indeterminate != true) | .coverage=$cov[0] | .suites=$cov[0].suites | .unmapped=$cov[0].unmapped | .omitted=$cov[0].omitted | .extraction={attempted:($covatt==1), exit_code:$covrc, log_bytes:$covbytes} + (if $coverr == "" then {} else {stderr:$coverr} end) | .tail=$tail' \
+      "$rec" > "$rec.finish.$$.tmp" 2>/dev/null && mv -f "$rec.finish.$$.tmp" "$rec"
+    write_rc=$?
+    if [ "${FLEET_CHECK_BREAK_STATE_WRITE:-0}" = 1 ]; then
+      printf '%s\n' "fleet-check: TEST SEAM FLEET_CHECK_BREAK_STATE_WRITE=1 - the terminal write is treated as failed on purpose so the fallback path can be exercised (fleet-28fzw)" >> "$log"
+      write_rc=1
+    fi
+    if [ "$write_rc" -ne 0 ]; then
+      # fleet-2jgv8-adjacent: A TERMINAL WRITE THAT FAILS MUST NOT LEAVE 'RUNNING' BEHIND. Measured 2026-10-15: a
+      # jq syntax error made this write fail SILENTLY (stderr is discarded at the top of this worker and the
+      # worker still exits 0), so the record kept state RUNNING - a finished gate that reads as a queued one.
+      #
+      # fleet-28fzw, FOUND BY THE REVIEWER AND WORSE THAN THE DEFECT IT FIXED: the first version of this fallback
+      # only wrote the record, while the [check] message is built from $st/$rc a few lines below - so a failed
+      # write produced an INCONCLUSIVE RECORD and a false-green "PASS (exit 0)" NOTIFICATION. A missing signal
+      # costs time; a false signal costs correctness (a lane would land on it). ONE SOURCE OF TRUTH, and it is
+      # these variables: the record is written FROM them, and on this path they are set to what the record says.
+      st=INCONCLUSIVE
+      state_reason="the terminal record could not be written by jq (status ${write_rc}); the gate finished and its log is the evidence"
+      printf '{"state":"INCONCLUSIVE","state_reason":"%s","finished":true}\n' "$state_reason" > "$rec" 2>/dev/null || true
+      printf '%s\n' "fleet-check: the terminal record could not be written (status ${write_rc}); recorded INCONCLUSIVE and the notification says so (fleet-28fzw)" >> "$log"
+    fi
+  else
+    jq --arg st "$st" --arg sreason "$state_reason" --arg witnessed "$witnessed" --argjson proof "$producer_proof" --arg declared "$producer_declared" --argjson rc "$rc" --argjson s "$secs" --arg tail "$tail" --argjson run "$run" --argjson ws "$wait_json" --argjson wu "$wu_bool" \
+      --argjson covatt "$cov_attempted" --argjson covrc "$cov_rc" --argjson covbytes "$cov_bytes" --arg coverr "$cov_err" \
+      '.state=$st | .witnessed=$witnessed | .state_reason=$sreason | if .kind == "fast" then .verdict_policy=1 | .verdict_source=(if $st != "PASS" then "unverified" elif $declared == "" then "implied-from-rc-so-output" elif $proof.producer_kind == "no-work-exempt" then "producer-no-work-exempt" elif $proof.producer_kind == "manifest" then "producer-manifest" else "producer-line" end) | .verdict_log=.log | if $st == "PASS" and $declared != "" then .pass_contract=$proof.pass_contract | .producer_line=$proof.producer_line | if $proof.escalation then .producer_escalation=$proof.escalation else . end else . end else . end | .rc=$rc | .secs=$s | .run_s=$run | .wait_s=$ws | .wait_unknown=$wu | .extraction={attempted:($covatt==1), exit_code:$covrc, log_bytes:$covbytes} + (if $coverr == "" then {} else {stderr:$coverr} end) | .tail=$tail' \
+      "$rec" > "$rec.finish.$$.tmp" 2>/dev/null && mv -f "$rec.finish.$$.tmp" "$rec"
+    write_rc=$?
+    if [ "${FLEET_CHECK_BREAK_STATE_WRITE:-0}" = 1 ]; then
+      printf '%s\n' "fleet-check: TEST SEAM FLEET_CHECK_BREAK_STATE_WRITE=1 - the terminal write is treated as failed on purpose so the fallback path can be exercised (fleet-28fzw)" >> "$log"
+      write_rc=1
+    fi
+    if [ "$write_rc" -ne 0 ]; then
+      # fleet-2jgv8-adjacent: A TERMINAL WRITE THAT FAILS MUST NOT LEAVE 'RUNNING' BEHIND. Measured 2026-10-15: a
+      # jq syntax error made this write fail SILENTLY (stderr is discarded at the top of this worker and the
+      # worker still exits 0), so the record kept state RUNNING - a finished gate that reads as a queued one.
+      #
+      # fleet-28fzw, FOUND BY THE REVIEWER AND WORSE THAN THE DEFECT IT FIXED: the first version of this fallback
+      # only wrote the record, while the [check] message is built from $st/$rc a few lines below - so a failed
+      # write produced an INCONCLUSIVE RECORD and a false-green "PASS (exit 0)" NOTIFICATION. A missing signal
+      # costs time; a false signal costs correctness (a lane would land on it). ONE SOURCE OF TRUTH, and it is
+      # these variables: the record is written FROM them, and on this path they are set to what the record says.
+      st=INCONCLUSIVE
+      state_reason="the terminal record could not be written by jq (status ${write_rc}); the gate finished and its log is the evidence"
+      printf '{"state":"INCONCLUSIVE","state_reason":"%s","finished":true}\n' "$state_reason" > "$rec" 2>/dev/null || true
+      printf '%s\n' "fleet-check: the terminal record could not be written (status ${write_rc}); recorded INCONCLUSIVE and the notification says so (fleet-28fzw)" >> "$log"
+    fi
+  fi
+  rm -f "$cov_out"
+
+  # POST notification to inbox BEFORE recording done/notified in rec (fleet-wq10, fleet-nrrt, fleet-i1vf)
+  local notified_ok=0
+  local notif_sha="${sha:-$(jq -r '.sha // empty' "$rec" 2>/dev/null || true)}"
+  if [ -n "$notif_sha" ]; then
+    local waiters
+    waiters=$(jq -r ".waiters[] // empty" "$rec" 2>/dev/null | sort -u || true)
+    [ -z "$waiters" ] && waiters="${FLEET_LANE:-}"
+    # Suppress duplicate repeat notification if record was already notified
+    local already_notified
+    already_notified=$(jq -r '.notified // empty' "$rec" 2>/dev/null || true)
+    if [ -n "$waiters" ] && [ -z "$already_notified" ]; then
+      local asking_lane
+      asking_lane=$(jq -r '.lane // empty' "$rec" 2>/dev/null || true)
+      [ -z "$asking_lane" ] && asking_lane="${FLEET_LANE:-unknown}"
+      local job_id="${tree:-$(jq -r '.tree // empty' "$rec" 2>/dev/null || echo "unknown")}"
+      local run_id="${worker_run_id:-run-$$-${start:-0}}"
+      local client_id="check-$job_id-${fast:+fast-}$st"
+      local all_ok=1
+      for w in $waiters; do
+        local body
+        body=$(jq -nc --arg to "$w" --arg cid "$client_id" --arg t "[check] $([ -n "$fast" ] && echo fast || echo full) gate for $notif_sha (asked by $asking_lane, job $job_id) : $st (exit $rc, $timing)$prev_log_note$note$cov_note. Log: $log. Tail:
+$tail
+witnessed: $witnessed" '{to:$to,from_lane:"gate",text:$t,client_id:$cid}')
+        curl -s -f -m 20 -X POST -H "content-type: application/json" --data-binary "$body" "http://localhost:${FLEET_INBOX_PORT:-7777}/msg" >/dev/null 2>&1 || all_ok=0
+      done
+      [ "$all_ok" -eq 1 ] && notified_ok=1
+      # fleet-28fzw: THE NOTIFICATION IS BUILT FROM $st, SO THE STATE IT CARRIED IS WRITTEN TO THE LOG. Two sources
+      # of truth for "did this gate pass" is the defect; this line makes the notified state auditable next to the
+      # record it was derived from, and it is what the arm asserts on.
+    fi
+  fi
+
+  # Record .done and .notified AFTER the POST has completed (fleet-wq10, fleet-nrrt). .witnessed is deliberately
+  # NOT written here any more: it went out with the terminal state above, so a reader that stops at the terminal
+  # state always finds it (fleet-c050). .done remains the POST/notification marker.
+  # fleet-28fzw/fleet-phdyb: THE NOTIFIED STATE IS RECORDED HERE, BESIDE THE STATE IT WAS DERIVED FROM, so a
+  # divergence between what the lane was told and what the record says is auditable - and so it cannot corrupt the
+  # producer manifest, which is the LOG's last line (an earlier version of this audit line went to the log and made
+  # a valid producer-manifest escalation resolve as UNKNOWN: tests/producer-verdict.test.sh).
+  jq --argjson nok "$notified_ok" --arg nst "$st" --argjson nrc "${rc:-0}" \
+    '.done=(now|todate) | .notified_state=$nst | .notified_rc=$nrc | if $nok == 1 then .notified=(now|todate) else del(.notified) end' \
+    "$rec" > "$rec.finish.$$.tmp" 2>/dev/null && mv -f "$rec.finish.$$.tmp" "$rec"
+
+  exec 9>&-
+  # fleet-1n2q3: A KILL IS NOT A VERDICT, AND IT IS NOT AN ABSENCE EITHER. This line used to be
+  # `[ "$st" = KILLED ] && rm -f "$rec"`, and the erasure was the defect: a deleted record is
+  # indistinguishable from a run that never happened, which is how a killed-but-green pass became a silent
+  # absence (fleet-4nm4). The comment was right that a kill is not a verdict; the mistake was concluding the
+  # only way to say so is to leave nothing behind. "NO VERDICT" AND "NO RECORD" ARE DIFFERENT FACTS.
+  #
+  # THE DELETION WAS LOAD-BEARING, SO IT COULD NOT SIMPLY BE DROPPED: the record's state is what decides
+  # whether the next ask runs the gate (the `case $(state)` dispatch above). A KILLED record read as a cache
+  # hit would make a killed run block its own retry - a new bug in place of the old one. What makes the kept
+  # record safe, named so a reader can check it rather than trust it:
+  #   * the dispatch has an INTERRUPTED branch that re-runs the gate and never exits 0 - the same path
+  #     UNKNOWN takes, not a new one. It is an explicit branch, not the absence of a match, so a later
+  #     catch-all cannot silently turn it into a hit;
+  #   * record_identity(), the only predicate that serves a verdict, verifies a FAST record only when
+  #     `.state == PASS` (and rejects a kind/tree mismatch for every state);
+  #   * remote/producer-verdict.py --apply rewrites only records whose state is PASS;
+  #   * bin/fleet-land-message:read_gate quotes only a verdict state (it refuses NONE, UNKNOWN and now
+  #     INTERRUPTED), so a killed run is never carried into a landing message as a gate;
+  #   * remote/lanes.sh:lane_has_live_gate() (fleet-4nm4) requires `.state == RUNNING`, and this state is
+  #     deliberately not RUNNING, so an interrupted record is never read as an in-flight gate.
+  # STALE and INCONCLUSIVE are the precedents: both are already KEPT by design and both are non-verdicts.
+  # WHERE THE OLD DELETION IS DELIBERATELY KEPT: `--stop` still removes its record. That is an operator
+  # saying "stopped, no verdict" about a run they chose to end, not a run that died - and test 8 pins it.
+  #
+  # WHAT THE RECORD CARRIES, so the fact outlives the process: the classifier's own word for why the run
+  # ended (interrupted_from, so KILLED and INTERRUPTED are never mistaken for two different things), the
+  # SIGNAL when a signal is what ended it, the short cause when it was not (124 is the bound's own timeout,
+  # 126/127 could never execute, 254/255 never took a slot - the same rc values the classifier above calls
+  # KILLED), and the TIME of the interruption (.at is when the run STARTED, and .rc alone cannot say whether
+  # the run was bound-killed or signalled). Written by atomic mv, like the terminal state above.
+  if [ "$st" = KILLED ]; then
+    local isig="" iby="unknown"
+    case $rc in
+      143) isig=TERM; iby=sigterm ;;
+      137) isig=KILL; iby=sigkill ;;
+      124) iby=bound-timeout ;;
+      126) iby=cannot-execute ;;
+      127) iby=command-not-found ;;
+      254|255) iby=never-took-a-slot ;;
+    esac
+    jq --arg sig "$isig" --arg by "$iby" \
+      '.state="INTERRUPTED" | .interrupted_from="KILLED" | .signal=(if $sig == "" then null else $sig end) | .interrupted_by=$by | .interrupted_at=(now|todate)' \
+      "$rec" > "$rec.interrupted.$$.tmp" 2>/dev/null && mv -f "$rec.interrupted.$$.tmp" "$rec" || rm -f "$rec.interrupted.$$.tmp"
+  fi
+  in_finish=0
+  finished=1
+  return 0
+}
+
+sweep_group() {
+  local pg=$1
+  [ -n "$pg" ] || return 0
+  kill -TERM -"$pg" 2>/dev/null
+  local i=0
+  while kill -0 -"$pg" 2>/dev/null && [ $i -lt 10 ]; do
+    sleep 0.1; i=$((i+1))
+  done
+  kill -KILL -"$pg" 2>/dev/null
+}
+
+on_term() {
+  [ "${in_finish:-0}" -eq 1 ] && return 0
+  trap - TERM
+  sweep_group "$job_pid"
+  finish 143
+  exit 143
+}
+trap on_term TERM
+
+cd_failed=0
+cd "$dir" || { cd_failed=1; finish 7; exit 7; }
+
+# fleet-b5yb: THE RECORD MUST DESCRIBE WHAT THE SUITES COULD READ, AND THAT IS MORE THAN HEAD's TREE.
+# HEAD^{tree} alone misses two things, both measured on this branch after its first review:
+#   (1) A WORKING-TREE MUTATION - a command that rewrites a tracked file without committing. Reproduced:
+#       CHECK_FAST_CMD='printf corrupt > input; echo gate-observed-$(cat input)' recorded state=PASS with
+#       tree=1a84bec8 (the ORIGINAL commit tree) while the gate had read 'corrupt' and status said ' M input'.
+#   (2) A ROUND TRIP - checkout/mutate A->B->A during the run. START-AND-END EQUALITY IS NOT CONTINUITY, so
+#       that variant needs a witness DURING the run, not at its ends.
+# So fingerprint three things: HEAD's tree, ANY uncommitted content (porcelain names it, the diff hashes it),
+# and sample that fingerprint while the run is live. Any disagreement means the suites did not read one settled
+# tree, and finish() records STALE instead of PASS/FAIL.
+worktree_digest() {
+  { git rev-parse 'HEAD^{tree}' 2>/dev/null
+    # fleet-arx8: match the convention of the guard 178 lines above (:187), which deliberately ignores
+    # untracked files. Without this the digest counted a gate's OWN BYPRODUCTS as a tree mutation - a python
+    # gate creates __pycache__/, which is untracked, which dirtied the porcelain, which turned a clean run
+    # STALE (measured: 4 of the 5 union-gate failures were this). The suites read tracked content, so tracked
+    # content is what decides whether the tree moved.
+    git status --porcelain --untracked-files=no 2>/dev/null
+    git diff HEAD 2>/dev/null | sha256sum
+    # agents-bp6m: THE COMPONENTS ABOVE ARE CONTENT-ADDRESSED BUT NOT CONTENT-COMPLETE, AND THE OLD LAST TWO WERE
+    # NOT CONTENT AT ALL - they hashed size and nsec ctime, so ANY write to a tracked file moved the digest even
+    # when the bytes were identical. Measured on a clean worktree: a suite that rewrote a tracked file with the
+    # SAME bytes turned a genuine verdict into STALE (the reviewer's recipe: cp f tmp && mv tmp f). ctime cannot
+    # distinguish "rewritten identically" from "changed", so the witness was reporting a write where the thing it
+    # exists to report is a CONTENT change - and a repo whose suites rewrite a tracked file got STALE (no verdict
+    # at all) on every such run. THIS IS INTERMITTENT BY NATURE, which is why the acceptance is "a clean run on a
+    # tree whose suites touched tracked files reads a genuine verdict", not "every run reads clean": it fires when
+    # a selected suite touches a tracked file inside the run window.
+    #
+    # THE WITNESS IS NOW THE CONTENT OF EVERY TRACKED PATH IN THE WORKING TREE (agents-bp6m). It is a stronger
+    # witness than the components above it in one measured respect, not merely a different one: `git diff HEAD`
+    # consults the INDEX, so a tracked file marked assume-unchanged or skip-worktree can be rewritten under it and
+    # the diff stays EMPTY (measured: diff --name-only printed nothing while the file's bytes had changed), while
+    # a direct read of the path sees the new bytes. Reading the bytes is the point, so no index state can hide a
+    # change from this line.
+    worktree_content_digest | sha256sum
+  } | sha256sum | cut -c1-16
+}
+
+# agents-bp6m: the CONTENT of every tracked path in the working tree, as one hash - the working-tree half of the
+# fingerprint. No mtime, no ctime, no size: bytes only, so a rewrite that produces identical bytes is not a
+# change. `git hash-object` FOLLOWS a symlink, so a link to a file outside the repo contributes its TARGET's
+# content and a target rewrite is witnessed through the link (fleet-sohq) - with no second pass to pay for.
+worktree_content_digest() {
+  local hashes f
+  if hashes=$(git ls-files -z 2>/dev/null | xargs -0 -r git hash-object --no-filters -- 2>/dev/null); then
+    # THE HAPPY PATH IS ALSO THE FAST PATH: one git process for the whole list, measured at 0.030s for 381
+    # tracked files against 0.020s for the metadata form it replaces, and 0.027s against 0.023s for 2280 files.
+    printf '%s\n' "$hashes"
+  else
+    # GIT ABORTS THE WHOLE BATCH ON A PATH IT CANNOT READ, and a truncated list would silently weaken the
+    # witness instead of failing it: measured, one broken symlink in a six-path repo yielded TWO hashes and
+    # exit 123, with no indication in the output that four paths were skipped. So the status is checked, and
+    # on failure every path is read on its own with a MARKER for the ones that have no content to hash (a
+    # broken symlink, a link to a directory, a submodule). A marker is a witness of the path's identity, not
+    # of content that does not exist, and it keeps the digest complete and stable across the two readings.
+    while IFS= read -r -d '' f; do
+      if [ -f "$f" ]; then
+        git hash-object --no-filters -- "$f" 2>/dev/null || printf 'unhashable %s\n' "$f"
+      else
+        printf 'unreadable-as-content %s\n' "$f"
+      fi
+    done < <(git ls-files -z 2>/dev/null)
+  fi
+}
+
+# fleet-a2uua: THE WITNESS MUST BE SAMPLED WHERE THE SUITES ARE ABOUT TO READ, NOT WHERE THEY QUEUED. The
+# digest above answers "did anything change since I queued", but the suites run much later: dependency setup
+# and the heavy-queue wait sit between the two, and the queue wait alone is routinely 60-4200 s on this VM
+# (measured in the cached records: the STALE records below have wait_s of 60, 79, 189, 716, 887 and 1285 against
+# run_s of 1-4 s for three of them, i.e. the disagreement cannot have come from a suite that barely ran). So a
+# write by ANY process in that window - another lane, a git operation, a tool - turned a perfectly good run
+# STALE by construction, and a false STALE costs a full re-gate of the scarcest resource on the VM.
+# This sample is taken inside the slot, immediately before the command, and it reports both the fingerprint and
+# whether the tree was DIRTY at that instant: a dirty tree means the suites are about to read bytes this tree
+# does not describe, which is STALE whatever the end sample says. The pre-run window is then only ever a
+# NOTE (recorded on the record), never a demotion, because nothing had read those bytes yet.
+witness_run_start() {
+  printf '%s %s\n' "$(worktree_digest)" "$(git status --porcelain --untracked-files=no 2>/dev/null | grep -c .)"
+}
+export -f witness_run_start worktree_digest worktree_content_digest
+
+# fleet-arx8: the fingerprint of what the suites could read when the run began, compared against the same
+# reading after it stops. It is a RECORDED FACT rather than a poll: the start and end readings are taken around
+# the run, so there is no sampling interval to hide in. agents-bp6m made it a CONTENT witness (tree hash,
+# porcelain, diff, and the bytes of every tracked path); it was previously keyed on nsec ctime, which reported a
+# write where a content change is what matters, so a suite that rewrote a tracked file with identical bytes
+# turned a genuine verdict into STALE.
+#
+# THE FLOOR OF THIS WITNESS, STATED RATHER THAN IMPLIED: because it compares CONTENT at the two ends of the run,
+# a write that is FULLY REVERTED before the run stops leaves both readings identical and is not witnessed (it was
+# visible to the old ctime form, which is the one thing that form bought). So the guarantee is "the tree the
+# suites READ had the content recorded at the END of the run", not "no byte ever changed mid-run", and the record
+# says exactly that in .witnessed. Closing the gap would need continuous observation of writes (an inotify-style
+# watcher, a new long-lived process beside the gate) rather than a digest function, and it is not attempted here.
+digest_start=$(worktree_digest)
+fleet-deps > "$log" 2>&1 &
+job_pid=$!
+wait "$job_pid" 2>/dev/null || true
+job_pid=""
+
+# fleet-cph0: the instant this worker is ready to contend for the heavy slot. Dependency setup above is NOT
+# queue waiting, so the wait is measured from here, not from `start`. (Stamped inside the heredoc worker by
+# the fleet-5bzu rebase.)
+ready_ns=$(date +%s%N 2>/dev/null || echo "")
+
+# fleet-a2uua: outside the repo on purpose (writing it inside would itself dirty the worktree, the same
+# reason the log lives in ~/.fleet/checks). One file per worker; the LAST attempt wins, because that is the
+# attempt whose command ran.
+witness_file="${rec%.json}.witness.$$"; rm -f "$witness_file"   # $C is NOT set in this worker: derive from $rec
+hdir=${FLEET_HEAVY_DIR:-/tmp/fleet-heavy}
+[ -n "$fast" ] && [ -n "${FLEET_FAST_SLOTS:-}" ] && [ -z "${FLEET_HEAVY_DIR:-}" ] && hdir="/tmp/fleet-heavy-fast"
+for attempt in 1 2 3 4 5 6; do   # re-queue after being preempted by the merger (fleet-heavy)
+  rm -f "$hdir/preempted.$$" "$hdir/preempted.${job_pid:-0}"
+  # fleet-m9cr: THE QUEUED TREE MUST BE THE TREE THAT RUNS. This worker inherits the caller cwd, and the
+  # command below is evaluated when the heavy slot opens - potentially 300+ seconds after the check was
+  # queued. A lane that queues tree A and then switches its worktree to branch B would have the suites of B
+  # run, with the result cached under the sha of A: a PASS for a tree that was never exercised. So the FIRST
+  # thing the invocation does is re-derive the tree in the shell that is about to run the command, and
+  # refuse on a mismatch. This is the write-side half of fleet-8pqa, which refuses a cached record naming a
+  # tree it did not exercise; this half stops such a record being produced in the first place. The quoting
+  # below is deliberately asymmetric and MUST NOT be tidied: $tree expands HERE, in the fleet-check shell
+  # (it is the queued tree, and escaping it would compare the runtime tree against itself), while
+  # \$cur_tree and \$(git ...) are escaped so they are evaluated INSIDE bash -c, in the worktree the command
+  # would actually run in. git rev-parse HEAD^{tree} resolves against the same cwd the command gets, which is
+  # the whole point: the comparison is between the tree that was queued and the tree the command would run.
+  fleet-heavy ${fast:+--pool fast} timeout --foreground -k 30 "$t" bash -c "echo \"=== fleet-check gate started \$(date -u +%T)\"; cur_tree=\$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null || echo none); if [ \"\$cur_tree\" != \"$tree\" ]; then echo \"fleet-check: REFUSING to run - the worktree HEAD moved after this check was queued (queued tree $tree, current HEAD tree \$cur_tree). Running the command now would execute the suites of ANOTHER tree and cache the result under $tree, so nothing is run and nothing is cached (fleet-m9cr). Return to the queued tree, or queue a fresh check for the current one.\" >&2; exit 1; fi; printf '%s\\n' \"\$(witness_run_start)\" > \"$witness_file\"; $cmd" >> "$log" 2>&1 &
+  job_pid=$!
+  wait "$job_pid"
+  rc=$?
+
+  # Clean up any surviving descendants in the job process group (e.g. timeout --foreground
+  # timed out and left grandchildren running, or command backgrounded a worker)
+  if [ "$rc" -ne 0 ] || kill -0 -"$job_pid" 2>/dev/null; then
+    sweep_group "$job_pid"
+  fi
+
+  if [ -f "$hdir/preempted.$job_pid" ] || [ -f "$hdir/preempted.$$" ]; then
+    rm -f "$hdir/preempted.$job_pid" "$hdir/preempted.$$"
+    echo "=== fleet-check: preempted by the merger; re-queued (attempt $((attempt + 1)))" >> "$log"
+    sleep 5
+    continue
+  fi
+  break
+done
+rm -f "$hdir/preempted.$job_pid" "$hdir/preempted.$$"
+if [ -s "$witness_file" ]; then read -r digest_run run_dirty < "$witness_file" 2>/dev/null || true; fi
+rm -f "$witness_file"
+# fleet-a2uua: an EMPTY sample must be visible rather than silent - without it the ladder below falls back to
+# the pre-queue comparison, which is the behaviour this bead exists to narrow, and a reader of the record would
+# have no way to tell which witness produced the state.
+[ -n "${digest_run:-}" ] || echo "fleet-check: the in-slot witness sample was NOT taken (digest_run empty): the run will be recorded STALE rather than PASS, because a missing instrument must not be the permissive one (fleet-7qqab)" >> "$log"
+trap - TERM
+finish "$rc"
+WORKER_EOF
+
+chmod +x "$worker_script"
+setsid nohup bash "$worker_script" "$rec" "$log" "$top" "$CHECK_TIMEOUT" "$CHECK_CMD" "$tree" "$sha" "${FAST:-}" "$cov_script" "$worker_script" "$PRODUCER_VERIFIER" "${CHECK_FAST_PASS_RE:-}" "${CHECK_FAST_NO_WORK_RE:-}" "${CHECK_FAST_MANIFEST_RE:-}" "${CHECK_FAST_COVERAGE_REQUIRED:-0}" "${CHECK_FAST_NO_WORK_POLICY:-unknown}" >/dev/null 2>&1 < /dev/null 9>&- &
+worker_pid=$!
+jq --argjson p "$worker_pid" '.pid=$p' "$rec" > "$rec.pid.$$.tmp" 2>/dev/null && mv -f "$rec.pid.$$.tmp" "$rec" 2>/dev/null || true
+echo "fleet-check: started the $([ -n "$FAST" ] && echo FAST || echo full) gate for $sha (\`$CHECK_CMD\`, bound ${CHECK_TIMEOUT}s). You'll get a [check] message. End your turn; don't poll."

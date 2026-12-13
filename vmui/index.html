@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>fleet VM</title>
+<script>
+// Same explicit theme as the hub dashboard: black by default, remembered, never the OS setting.
+(function () {
+  var t = "black";
+  try { t = localStorage.getItem("fleet-theme") === "light" ? "light" : "black"; } catch (e) {}
+  document.documentElement.setAttribute("data-theme", t);
+  window.__setTheme = function (v) {
+    document.documentElement.setAttribute("data-theme", v);
+    try { localStorage.setItem("fleet-theme", v); } catch (e) {}
+    var b = document.getElementById("theme"); if (b) b.textContent = v === "black" ? "\u263e black" : "\u2600 white";
+  };
+})();
+</script>
+<style>
+:root,[data-theme=black]{color-scheme:dark;--bg:#000;--fg:#f4f4f5;--mut:#a1a1aa;--card:#0c0c0e;--line:#26262b;--soft:#151518;--acc:#7cb0ff;--acc-soft:#0f1a2c;--ok:#3ddc97;--warn:#fbbf24;--bad:#ff6b6b;--r:10px}
+[data-theme=light]{color-scheme:light;--bg:#f6f7f9;--fg:#16181d;--mut:#667085;--card:#fff;--line:#e4e7ec;--soft:#f2f4f7;--acc:#2563eb;--acc-soft:#e8efff;--ok:#16a34a;--warn:#b45309;--bad:#dc2626}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--fg)}
+a{color:var(--acc)}code,pre{font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+header{position:sticky;top:0;z-index:20;display:flex;gap:.75rem;align-items:center;padding:.6rem 1.25rem;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(6px);flex-wrap:wrap}
+h1{font-size:1.05rem;margin:0}h3{font-size:.8rem;margin:0 0 .5rem;text-transform:uppercase;letter-spacing:.05em;color:var(--mut)}
+.mut{color:var(--mut)}.small{font-size:12px}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.spacer{flex:1}
+nav.tabs{display:flex;background:var(--soft);border-radius:8px;padding:2px}
+nav.tabs a{border:0;background:none;padding:.3rem .8rem;border-radius:6px;color:var(--mut);font-weight:550;text-decoration:none}
+nav.tabs a[aria-selected=true]{background:var(--card);color:var(--fg);box-shadow:0 1px 2px rgb(0 0 0/.08)}
+select,button,input,textarea{font:inherit;color:var(--fg)}
+select,input,textarea{padding:.35rem .55rem;border:1px solid var(--line);border-radius:7px;background:var(--card);min-width:0}
+textarea{resize:vertical;width:100%}
+button{cursor:pointer;padding:.3rem .7rem;border:1px solid var(--line);border-radius:7px;background:var(--card)}
+button:hover{border-color:var(--acc)}button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button.danger:hover{border-color:var(--bad);color:var(--bad)}button:disabled{opacity:.55;cursor:default}
+main{padding:1rem 1.25rem 3rem;max-width:1600px;margin:0 auto;display:grid;gap:1rem}
+.hidden{display:none!important}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:1rem;min-width:0}
+.pill{display:inline-flex;align-items:center;gap:.3rem;padding:.05rem .5rem;border-radius:99px;border:1px solid var(--line);font-size:12px;margin:.1rem .15rem .1rem 0;white-space:nowrap;background:var(--soft)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mut);display:inline-block;flex:none}
+.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}.dot.busy{background:var(--acc);animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.lanesplit{display:grid;gap:1rem;grid-template-columns:minmax(300px,420px) minmax(0,1fr);align-items:start}
+@media(max-width:1000px){.lanesplit{grid-template-columns:minmax(0,1fr)}}
+.lane{border:1px solid var(--line);border-radius:var(--r);padding:.7rem .8rem;background:var(--card);cursor:pointer;display:grid;gap:.3rem;margin-bottom:.6rem}
+.lane:hover{border-color:var(--acc)}.lane[aria-current=true]{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc-soft)}
+.lane .top{display:flex;gap:.5rem;align-items:center}.lane .nm{font-weight:650}
+.lane .last{font:12px/1.4 ui-monospace,monospace;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar{height:5px;border-radius:3px;background:var(--soft);overflow:hidden}.bar>i{display:block;height:100%;background:var(--acc)}
+.log{height:calc(100vh - 290px);min-height:320px;overflow:auto;background:var(--soft);border-radius:8px;padding:.5rem .7rem;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.log div{white-space:pre-wrap;overflow-wrap:anywhere;padding:1px 0}
+.log .t{color:var(--mut);margin-right:.5rem}.log .k-tool{color:var(--mut)}.log .k-say{color:var(--fg)}.log .k-in{color:var(--acc);font-weight:600}.log .k-err{color:var(--bad)}.log .k-sys{color:var(--warn)}.log .k-idle{color:var(--ok)}
+.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}th{font-weight:600;color:var(--mut);font-size:12px}td.n,th.n{text-align:right}
+.grid3{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));align-items:start}
+.board{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));align-items:start}
+.col{background:var(--soft);border-radius:var(--r);padding:.6rem}
+.bead{display:block;color:inherit;text-decoration:none;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.5rem .6rem;margin-top:.5rem;cursor:pointer;font-size:13px}
+a.lane{color:inherit;text-decoration:none}
+.bpage{display:grid;gap:1rem;grid-template-columns:minmax(0,1fr) 300px;align-items:start}@media(max-width:900px){.bpage{grid-template-columns:minmax(0,1fr)}}
+.bpage label{display:grid;gap:.25rem;font-size:12px;color:var(--mut);margin-bottom:.5rem}.bpage select,.bpage input{width:100%}.bead:hover{border-color:var(--acc)}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(640px,100vw);background:var(--card);border-left:1px solid var(--line);z-index:40;overflow:auto;padding:1rem 1.25rem;box-shadow:-8px 0 30px rgb(0 0 0/.15)}
+.cmt{border-top:1px solid var(--line);padding:.5rem 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.spin{display:inline-block;width:11px;height:11px;border:2px solid var(--line);border-top-color:var(--acc);border-radius:50%;animation:sp .7s linear infinite;vertical-align:-1px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.toast{position:fixed;bottom:1rem;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:.5rem .9rem;border-radius:8px;z-index:60}
+</style></head>
+<body>
+<header>
+  <h1 id="vmname">…</h1><span id="proj" class="mut small"></span>
+  <nav class="tabs"><a href="/lanes" data-nav="lanes">Lanes</a><a href="/beads" data-nav="beads">Beads</a><a href="/activity" data-nav="ops">Checks &amp; activity</a></nav>
+  <span class="spacer"></span>
+  <span id="hostpills" class="small"></span>
+  <button id="theme" title="Black or white theme (remembered on this device)">☾ black</button>
+  <select id="hold" title="Hold"><option value="off">hold: off</option><option value="no-new-work">hold: no new work</option><option value="full">hold: full</option></select>
+  <a id="hublink" class="small" href="#">fleet dashboard ↗</a>
+</header>
+<main>
+  <section id="tab-lanes" class="lanesplit">
+    <div><div id="lanes"></div><div id="pending" class="small mut"></div></div>
+    <div class="card">
+      <div class="row" style="margin-bottom:.5rem">
+        <strong id="lname">—</strong><span id="lmeta" class="small mut"></span><span class="spacer"></span>
+        <label class="small mut"><input type="checkbox" id="follow" checked> follow</label>
+        <button id="b-abort" class="danger" title="Abort the current run">Abort</button>
+        <button id="b-restart" title="Restart, same conversation">Restart</button>
+        <button id="b-fresh" title="Restart on a NEW conversation (state from beads)">Fresh</button>
+        <button id="b-stop" class="danger">Stop</button>
+      </div>
+      <div id="log" class="log"></div>
+      <div class="row" style="margin-top:.5rem">
+        <textarea id="msg" rows="2" placeholder="Message this lane (Enter = queue for when it's free, Ctrl+Enter = steer now)"></textarea>
+      </div>
+      <div class="row" style="margin-top:.4rem"><button class="primary" id="b-send">Send</button><button id="b-steer">Steer now</button><span id="sendst" class="small mut"></span></div>
+    </div>
+  </section>
+  <section id="tab-beads" class="hidden">
+    <div class="row" style="margin-bottom:.5rem"><input type="search" id="bq" placeholder="filter beads…"><label class="small mut"><input type="checkbox" id="ball"> include closed</label><span id="bdb" class="small mut"></span></div>
+    <div id="board" class="board"></div>
+    <p class="small mut"><b>Backlog</b> = open, nobody started (bd's "ready" means ready to <i>start</i>) · <b>Working</b> · <b>In review</b> · <b>Ready to land</b> = reviewed, waiting for the merger · <b>Blocked</b> · <b>Parked</b> = held for a decision · <b>Landed</b> = merged to main.</p>
+  </section>
+  <section id="tab-ops" class="hidden grid3">
+    <div class="card"><h3>Full-gate checks (fleet-check)</h3><div id="checks"></div></div>
+    <div class="card"><h3>Merge queue</h3><div id="mq"></div></div>
+    <div class="card"><h3>Last 24 h by lane</h3><div id="act"></div></div>
+    <div class="card"><h3>Models (24 h)</h3><div id="models"></div><h3 style="margin-top:1rem">Providers cooling down</h3><div id="cool" class="small"></div><h3 style="margin-top:1rem">Provider errors (30 min)</h3><div id="perr" class="small"></div></div>
+    <div class="card"><h3>Heavy-job queue</h3><div id="heavy" class="small"></div><h3 style="margin-top:1rem">Host</h3><div id="host" class="small"></div></div>
+    <div class="card"><h3>Reaper (latest)</h3><div id="reaper" class="small"></div></div>
+  </section>
+  <section id="tab-bead" class="hidden"></section>
+  <section id="tab-check" class="hidden card"></section>
+</main>
+<script type="module">
+import { STAGES, stage, isCoordination } from "/lifecycle.mjs";
+const STAGE_LABEL = Object.fromEntries(STAGES.map(([k, l]) => [k, l])), STAGE_HELP = Object.fromEntries(STAGES.map(([k, , h]) => [k, h]));
+const $ = (s) => document.querySelector(s), esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const ago = (iso) => { if (!iso) return "—"; const m = Math.round((Date.now() - Date.parse(iso)) / 60000); return m < 1 ? "now" : m < 60 ? m + "m" : m < 1440 ? Math.round(m / 60) + "h" : Math.round(m / 1440) + "d"; };
+const kfmt = (n) => n == null ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
+function toast(t) { const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.append(d); setTimeout(() => d.remove(), 3500); }
+async function post(p, b) { const r = await fetch(p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }); return r.json().catch(() => ({})); }
+let S = null, sel = null, es = null;
+
+// ---- router: stable URLs for everything
+//   /lanes/<lane>   /beads?q=&closed=1   /beads/<id>   /activity   /checks/<tree>
+// Plain clicks navigate in place; Ctrl/Cmd/middle-click open new windows (they're real links).
+let route = { page: "lanes" };
+function parseRoute() {
+  const p = location.pathname.replace(/\/+$/, "") || "/"; let m;
+  if ((m = p.match(/^\/lanes\/([^/]+)$/))) return { page: "lanes", lane: decodeURIComponent(m[1]) };
+  if ((m = p.match(/^\/beads\/([^/]+)$/))) return { page: "bead", id: decodeURIComponent(m[1]) };
+  if ((m = p.match(/^\/checks\/([0-9a-f]{40}(?:\.fast)?)$/))) return { page: "check", tree: m[1] };
+  if (p === "/beads") return { page: "beads" };
+  if (p === "/activity" || p === "/checks") return { page: "ops" };
+  return { page: "lanes" };
+}
+function go(url) { history.pushState(null, "", url); render(); }
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("a[href]"); if (!a || a.target === "_blank" || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const u = new URL(a.href, location.href); if (u.origin !== location.origin || u.pathname.startsWith("/api/")) return;
+  e.preventDefault(); go(u.pathname + u.search);
+});
+window.addEventListener("popstate", () => render());
+function render() {
+  route = parseRoute();
+  const nav = { bead: "beads", check: "ops" }[route.page] || route.page;
+  for (const x of document.querySelectorAll("nav.tabs a")) x.setAttribute("aria-selected", x.dataset.nav === nav);
+  for (const t of ["lanes", "beads", "ops", "bead", "check"]) $("#tab-" + t).classList.toggle("hidden", t !== route.page);
+  const vm = S?.vm || "fleet";
+  if (route.page === "lanes" && !route.lane && sel) { history.replaceState(null, "", `/lanes/${encodeURIComponent(sel)}`); route.lane = sel; }
+  if (route.page === "lanes") { if (route.lane && route.lane !== sel) { sel = route.lane; if (S) renderLanes(); openStream(); } document.title = `${sel || "lanes"} · ${vm}`; }
+  else if (route.page === "beads") { const q = new URLSearchParams(location.search); $("#bq").value = q.get("q") || ""; $("#ball").checked = q.get("closed") === "1"; document.title = `beads · ${vm}`; loadBeads(); }
+  else if (route.page === "bead") showBead(route.id);
+  else if (route.page === "check") showCheck(route.tree);
+  else document.title = `activity · ${vm}`;
+}
+const chan = "BroadcastChannel" in window ? new BroadcastChannel("vmui-beads") : null;
+const announce = (id) => chan?.postMessage({ id });
+if (chan) chan.onmessage = (e) => { if (route.page === "beads") loadBeads(); else if (route.page === "bead" && route.id === e.data?.id && !beadDirty()) showBead(route.id, true); };
+
+// ---- state
+async function refresh() {
+  try { S = await (await fetch("/api/state")).json(); } catch { return; }
+  $("#vmname").textContent = S.vm;
+  $("#proj").innerHTML = S.repo ? `<a href="https://github.com/${esc(S.repo)}" target="_blank">${esc(S.repo)}</a>` : esc(S.project || "hub");
+  $("#hublink").href = `https://${S.hub}.exe.xyz/`;
+  $("#hold").value = S.hold?.mode || "off";
+  const c = S.host.cpu, sdk = S.sdk;
+  $("#hostpills").innerHTML = [
+    c ? `<span class="pill" title="CPU user+sys / host steal, last 10 s">cpu ${c.user + c.sys}%${c.steal ? ` · <span class="${c.steal > 30 ? "bad" : c.steal > 10 ? "warn" : ""}">steal ${c.steal}%</span>` : ""}</span>` : "",
+    `<span class="pill">load ${S.host.load1.toFixed(1)}/${S.host.cpus}</span>`, `<span class="pill">mem ${S.host.mem_used_pct}%</span>`,
+    `<span class="pill" title="lane hosting">${S.mode === "sdk" ? `sdk host${sdk ? ` · ${sdk.rss_mb ?? "?"} MB${sdk.restarts ? ` · <span class=warn>${sdk.restarts} restarts</span>` : ""}` : ""}` : "rpc lanes"}</span>`,
+    S.autopilot === "off" ? `<span class="pill">autopilot off</span>` : "",
+    S.beads?.stages ? ["backlog", "working", "review", "to_land"].map((k) => `<a class="pill" href="/beads?stage=${k}" title="${esc(STAGE_HELP[k])}" style="text-decoration:none;color:inherit">${esc(STAGE_LABEL[k])} ${S.beads.stages[k] || 0}${k === "to_land" && S.merge?.branches?.length ? ` +${S.merge.branches.length} branch` : ""}</a>`).join("") : "",
+  ].join("");
+  renderLanes(); renderOps();
+}
+function laneDot(l) { if (!l.running) return "bad"; if (l.busy) return "busy"; if ((l.gates || 0) > 0 || (l.children || []).length) return "warn"; return "ok"; }
+function renderLanes() {
+  const L = S.lanes || [];
+  if (!sel || !L.some((l) => l.lane === sel)) { sel = L.find((l) => l.lane === "coord")?.lane || L[0]?.lane || null; const r0 = parseRoute(); if (sel && r0.page === "lanes" && !r0.lane) history.replaceState(null, "", `/lanes/${encodeURIComponent(sel)}`); }
+  $("#lanes").innerHTML = L.map((l) => {
+    const ctx = l.context, pct = ctx?.pct ?? null;
+    const state = !l.running ? (l.stopped ? "stopped" : "down") : l.busy ? "working" : (l.gates ? `waiting on ${l.gates} gate(s)` : (l.children || []).length ? "running jobs" : "idle");
+    return `<a class="lane" href="/lanes/${encodeURIComponent(l.lane)}" aria-current="${l.lane === sel}">
+      <div class="top"><span class="dot ${laneDot(l)}"></span><span class="nm">${esc(l.lane)}</span><span class="pill">${esc(l.role)}</span><span class="spacer"></span><span class="small mut">${state} · ${l.last_event_min ?? "—"}m</span></div>
+      <div class="small mut">${esc(l.model_now || l.model_pick || "")}${ctx ? ` · ctx ${kfmt(ctx.tokens)}${pct != null ? ` (${pct}%)` : ""}` : ""}</div>
+      ${pct != null ? `<div class="bar"><i style="width:${Math.min(100, pct)}%;${pct > 50 ? "background:var(--warn)" : ""}"></i></div>` : ""}
+      ${(l.held || []).map((b) => `<div class="small"><span class="pill">${esc(b.id)}</span>${esc(b.title)}</div>`).join("")}
+      ${(l.children || []).slice(0, 2).map((c) => `<div class="last" title="${esc(c.args)}">↳ ${esc(c.args)} (${Math.round(c.secs / 60)}m)</div>`).join("")}
+      <div class="last">${esc((l.last || []).slice(-1)[0] || "")}</div></a>`;
+  }).join("") || `<div class="mut">No lanes.</div>`;
+  const p = S.pending; $("#pending").textContent = p?.count ? `${p.count} message(s) waiting for delivery (oldest ${p.oldest_min} min)` : "";
+  const l = L.find((x) => x.lane === sel);
+  $("#lname").textContent = sel || "—";
+  $("#lmeta").textContent = l ? `${l.role} · ${l.model_now || l.model_pick || ""} · ${l.workdir || ""}` : "";
+  if (sel && (!es || es.lane !== sel)) openStream();
+}
+function cls(line) {
+  const s = line.slice(9, 11);
+  if (s.startsWith("⚙")) return "k-tool"; if (s.startsWith("✎")) return "k-say"; if (s.startsWith("▶")) return "k-in"; if (s.startsWith("·")) return "k-idle";
+  if (/✖|failed/.test(line.slice(9, 20))) return "k-err"; if (/^---|⇄|↻|…|ℹ|☐/.test(line.slice(9))) return "k-sys"; return "";
+}
+function openStream() {
+  if (es) es.close(); const log = $("#log"); log.innerHTML = ""; if (!sel) return;
+  es = new EventSource(`/api/lane/stream?lane=${encodeURIComponent(sel)}`); es.lane = sel;
+  es.onmessage = (e) => {
+    const line = JSON.parse(e.data), d = document.createElement("div"); d.className = cls(line);
+    d.innerHTML = `<span class="t">${esc(line.slice(0, 8))}</span>${esc(line.slice(9))}`; log.append(d);
+    while (log.childElementCount > 1500) log.firstChild.remove();
+    if ($("#follow").checked) log.scrollTop = log.scrollHeight;
+  };
+}
+async function sendMsg(steer) {
+  const text = $("#msg").value.trim(); if (!text || !sel) return;
+  $("#sendst").textContent = "sending…";
+  const r = await post("/api/lane/msg", { lane: sel, text, steer });
+  $("#sendst").textContent = r.ok ? (steer ? "steered" : r.busy ? "queued (lane is busy)" : "sent") : `failed: ${r.error || "?"}`;
+  if (r.ok) $("#msg").value = "";
+}
+$("#b-send").onclick = () => sendMsg(false); $("#b-steer").onclick = () => sendMsg(true);
+$("#msg").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMsg(e.ctrlKey || e.metaKey); } };
+$("#b-abort").onclick = async () => { if (sel && confirm(`Abort ${sel}'s current run?`)) { const r = await post("/api/lane/abort", { lane: sel }); toast(r.ok ? "aborted" : "abort failed"); } };
+for (const a of ["restart", "fresh", "stop"]) $("#b-" + a).onclick = async () => {
+  if (!sel) return; const why = prompt(`${a} ${sel}: reason (told to the lane)`, `Paul: ${a}`); if (why === null) return;
+  toast(`${a}ing ${sel}…`); const r = await post("/api/lane/action", { lane: sel, action: a, reason: why }); toast(r.ok ? r.out || "done" : `failed: ${r.out || r.error}`); setTimeout(refresh, 3000);
+};
+$("#hold").onchange = async (e) => {
+  const mode = e.target.value; const hours = mode === "off" ? 0 : prompt("Hours?", "8"); if (hours === null) { e.target.value = S.hold?.mode || "off"; return; }
+  const r = await post("/api/hold", { mode, hours: Number(hours) || 8, reason: "set from the VM UI" }); toast(r.error ? `hold failed: ${r.error}` : `hold ${mode}`); refresh();
+};
+
+// ---- ops tab
+function renderOps() {
+  $("#checks").innerHTML = (S.checks || []).length ? `<table><tr><th>state</th><th>sha</th><th>lane</th><th class=n title="gate run time">run</th><th class=n title="time waiting for the heavy-job slot">wait</th><th>when</th></tr>${S.checks.map((c) =>
+    `<tr><td class="${c.state === "PASS" ? "ok" : c.state === "FAIL" ? "bad" : "warn"}">${esc(c.state)}</td><td><a href="/checks/${esc(c.tree)}${c.kind === "fast" ? ".fast" : ""}"><code>${esc(c.sha)}</code></a>${c.kind === "fast" ? ' <span class="pill">fast</span>' : ""}</td><td>${esc(c.lane)}${(c.waiters || []).length > 1 ? ` +${c.waiters.length - 1}` : ""}</td><td class=n>${c.run_s ?? c.secs ?? "…"}s</td><td class="n mut">${c.wait_s != null ? c.wait_s + "s" : "–"}</td><td>${ago(c.done || c.at)}</td></tr>`).join("")}</table>` : `<div class="mut small">No fleet-check runs yet.</div>`;
+  const mq = S.merge || {}; const items = [...(mq.queued || []).map((q) => `bead <b>${esc(q.id)}</b> ${esc(q.title || "")}`), ...(mq.branches || []).map((b) => `<code>${esc(b.branch)}</code> +${b.ahead}${b.bead ? " · " + esc(b.bead) : ""} · ${b.age_min}m`)];
+  $("#mq").innerHTML = items.length ? items.map((x) => `<div class="small" style="padding:.2rem 0">${x}</div>`).join("") : `<div class="mut small">Empty.</div>`;
+  const per = S.activity?.per || {};
+  $("#act").innerHTML = Object.keys(per).length ? `<table><tr><th>lane</th><th class=n>runs</th><th class=n>model calls</th><th class=n>tools</th><th class=n>out tok</th><th class=n>pi cpu</th></tr>${Object.entries(per).map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td class=n>${v.runs}</td><td class=n>${v.llm}</td><td class=n>${v.tools}</td><td class=n>${kfmt(v.out)}</td><td class=n>${v.cpu ? Math.round(v.cpu) + "s" : "—"}</td></tr>`).join("")}</table>` : `<div class="mut small">No runs logged yet.</div>`;
+  const bm = S.activity?.byModel || {};
+  $("#models").innerHTML = Object.keys(bm).length ? `<table><tr><th>model</th><th class=n>calls</th><th class=n>out tok</th></tr>${Object.entries(bm).sort((a, b) => b[1].llm - a[1].llm).map(([k, v]) => `<tr><td>${esc(k)}</td><td class=n>${v.llm}</td><td class=n>${kfmt(v.out)}</td></tr>`).join("")}</table>` : `<div class="mut small">—</div>`;
+  $("#cool").innerHTML = Object.entries(S.cooldown || {}).map(([p, u]) => `<span class="pill">${esc(p)} until ${esc(u.slice(11, 16))}Z</span>`).join("") || `<span class="mut">none</span>`;
+  $("#perr").innerHTML = Object.entries(S.errors || {}).map(([p, e]) => `<div><b>${esc(p)}</b> ${e.count}× <span class="mut">${esc(e.sample.slice(0, 140))}</span></div>`).join("") || `<span class="mut">none</span>`;
+  $("#heavy").innerHTML = (S.heavy || []).map((x) => `<div><code>${esc(x)}</code></div>`).join("") || `<span class="mut">—</span>`;
+  const c = S.host.cpu || {};
+  $("#theme").textContent = document.documentElement.getAttribute("data-theme") === "light" ? "☀ white" : "☾ black";
+  $("#host").innerHTML = `cpu user ${c.user ?? "?"}% · sys ${c.sys ?? "?"}% · steal ${c.steal ?? "?"}% · idle ${c.idle ?? "?"}%<br>load ${S.host.load1.toFixed(2)} on ${S.host.cpus} CPUs · mem ${S.host.mem_used_pct}% · disk ${S.host.disk_used_pct ?? "?"}%${S.sdk ? `<br>SDK host: ${S.sdk.active}, ${S.sdk.rss_mb} MB, ${S.sdk.restarts} restarts, ${S.sdk.errors_24h} errors (24 h)` : ""}`;
+  $("#reaper").innerHTML = (S.reaper || []).map((r) => `<div style="padding:.2rem 0">${ago(r.at)} · <b>${esc(r.lane || "orphan")}</b> ${esc(r.why)}<br><code class="mut">${esc((r.cmd || "").slice(0, 120))}</code></div>`).join("") || `<span class="mut">nothing killed</span>`;
+}
+
+// ---- beads tab
+let B = null, BREADY = new Set();
+// bd list does not say whether an open bead's dependencies are met; `bd ready` does.
+const markBlocked = (i) => (i.status === "open" && i.dependency_count > 0 && !BREADY.has(i.id) ? { ...i, blocked: true } : i);
+async function loadBeads() {
+  const r = await (await fetch(`/api/beads?${$("#ball").checked ? "all=1" : ""}`)).json();
+  B = (r.dbs || []).find((d) => d.db === S?.project) || (r.dbs || [])[0] || null;
+  BREADY = new Set((B && B.ready) || []); renderBeads();
+}
+function renderBeads() {
+  if (!B) { $("#board").innerHTML = `<div class="mut">No beads DB on this VM.</div>`; return; }
+  $("#bdb").textContent = `db: ${B.db}${B.error ? " · " + B.error : ""}`;
+  const q = $("#bq").value.toLowerCase(), I = (B.issues || []).filter((i) => !q || `${i.id} ${i.title} ${i.assignee || ""} ${(i.labels || []).join(" ")}`.toLowerCase().includes(q));
+  const has = (i, l) => (i.labels || []).includes(l);
+  const want = new URLSearchParams(location.search).get("stage");
+  const cols = STAGES.filter(([k]) => ((k !== "landed" && k !== "closed") || $("#ball").checked) && (!want || k === want))
+    .map(([k, label]) => [label, I.filter((i) => !isCoordination(i) && stage(markBlocked(i)) === k).slice(0, k === "closed" || k === "landed" ? 60 : 500), STAGE_HELP[k]]);
+  $("#board").innerHTML = cols.map(([n, xs, help]) => `<div class="col"><h3 title="${esc(help)}">${n} <span class="mut">${xs.length}</span></h3>${xs.sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9)).map((i) =>
+    `<a class="bead" href="/beads/${encodeURIComponent(i.id)}"><div><span class="pill">P${i.priority ?? "?"}</span><b>${esc(i.id)}</b></div><div>${esc(i.title)}</div><div class="small mut">${esc(i.assignee || "unassigned")} · ${ago(i.updated_at)}${(i.labels || []).length ? " · " + esc(i.labels.join(", ")) : ""}</div></a>`).join("")}</div>`).join("");
+}
+function beadFiltersToUrl() { const q = new URLSearchParams(); if ($("#bq").value) q.set("q", $("#bq").value); if ($("#ball").checked) q.set("closed", "1"); history.replaceState(null, "", "/beads" + (q.toString() ? "?" + q : "")); }
+$("#bq").oninput = () => { beadFiltersToUrl(); renderBeads(); }; $("#ball").onchange = () => { beadFiltersToUrl(); loadBeads(); };
+async function showCheck(tree) {
+  const c = (S?.checks || []).find((x) => x.tree + (x.kind === "fast" ? ".fast" : "") === tree), r = await (await fetch(`/api/check?tree=${tree}`)).json();
+  document.title = `check ${c?.sha || tree.slice(0, 8)} · ${S?.vm || ""}`;
+  $("#tab-check").innerHTML = `<div class="row"><a href="/activity">← checks &amp; activity</a></div><h2 style="margin:.4rem 0">${c ? `<span class="${c.state === "PASS" ? "ok" : c.state === "FAIL" ? "bad" : "warn"}">${esc(c.state)}</span> · <code>${esc(c.sha)}</code> · ${esc(c.lane)}` : `tree ${esc(tree)}`}</h2>
+    ${c ? `<div class="small mut">${esc(c.cmd)} · ${c.secs ?? "…"}s · ${esc(c.done || c.at)}</div>` : ""}<pre style="white-space:pre-wrap;max-height:75vh;overflow:auto">${esc(r.log || "(no log)")}</pre>`;
+}
+const STATUSES = ["open", "in_progress", "blocked", "deferred", "closed"];
+const beadDirty = () => !!($("#ctext")?.value.trim()) || document.activeElement?.closest?.("#tab-bead form");
+async function showBead(id, quiet = false) {
+  if (!quiet) $("#tab-bead").innerHTML = `<div class="mut">loading ${esc(id)}…</div>`;
+  if (!S) { S = await (await fetch("/api/state")).json(); }
+  if (!S.project && !B) await loadBeads();
+  const db = S.project || (B && B.db); if (!db) { $("#tab-bead").innerHTML = `<div class="mut">No beads DB on this VM.</div>`; return; }
+  const r = await (await fetch(`/api/beads/show?db=${encodeURIComponent(db)}&id=${encodeURIComponent(id)}`)).json();
+  const i = Array.isArray(r.issue) ? r.issue[0] : (r.issue || {});
+  document.title = `${id} · ${i.title || ""}`;
+  const lanes = (S.lanes || []).map((l) => `${S.vm}-${l.lane}`);
+  $("#tab-bead").innerHTML = `<div class="row" style="margin-bottom:.5rem"><a href="/beads">← all beads</a><span class="spacer"></span><button id="bcopy">🔗 Copy link</button><a href="/beads/${encodeURIComponent(id)}" target="_blank">↗ new window</a></div>
+   <div class="bpage"><div class="card"><div class="small mut">${esc(db)} · ${esc(id)}${r.issue ? ` · <span class="pill" id="bstagepill" title="${esc(STAGE_HELP[stage(markBlocked(i))])}">${esc(STAGE_LABEL[stage(markBlocked(i))])}</span>` : ""} <span id="bsave" class="small" aria-live="polite"></span></div><h2 style="margin:.2rem 0 .6rem">${esc(i.title || id)}</h2>
+    ${r.error && !r.issue ? `<div class="bad">${esc(r.error)}</div>` : ""}
+    <pre style="white-space:pre-wrap;font:inherit">${esc(i.description || "")}</pre>${i.close_reason ? `<h3>Closed</h3><pre style="white-space:pre-wrap;font:inherit">${esc(i.close_reason)}</pre>` : ""}
+    <h3 style="margin-top:1rem">Comments (${(r.comments || []).length})</h3>
+    <form id="fcm"><textarea id="ctext" rows="3" placeholder="Add a comment…"></textarea><div class="row" style="margin-top:.4rem"><button class="primary">Comment</button></div></form>
+    ${(r.comments || []).slice().reverse().map((c) => `<div class="cmt"><div class="small mut">${esc(c.author)} · ${esc((c.created_at || "").slice(0, 16).replace("T", " "))}</div>${esc(c.text)}</div>`).join("") || `<div class="mut small">none</div>`}</div>
+   <div class="card"><form id="fupd"><h3>Edit</h3>
+    <label>Status<select name="status">${STATUSES.map((x) => `<option value="${x}" ${x === i.status ? "selected" : ""}>${x.replace("_", " ")}</option>`).join("")}</select></label>
+    <label>Priority<select name="priority">${[0, 1, 2, 3, 4].map((p) => `<option value="${p}" ${p === i.priority ? "selected" : ""}>P${p}</option>`).join("")}</select></label>
+    <label>Assignee<input name="assignee" list="vl" value="${esc(i.assignee || "")}"><datalist id="vl">${lanes.map((l) => `<option value="${esc(l)}">`).join("")}</datalist></label>
+    <button class="primary">Save</button></form>
+    <h3 style="margin-top:1rem">Details</h3><div class="small"><div>type ${esc(i.issue_type || "–")}</div><div>created ${esc((i.created_at || "").slice(0, 16))} by ${esc(i.created_by || "?")}</div><div>updated ${esc((i.updated_at || "").slice(0, 16))}</div>
+    ${(i.labels || []).length ? `<div>${i.labels.map((l) => `<span class="pill">${esc(l)}</span>`).join("")}</div>` : ""}</div></div></div>`;
+  $("#bcopy").onclick = () => { navigator.clipboard?.writeText(location.href); toast("link copied"); };
+  // Bead writes take 1-3 s (network + bd + dolt push). Show it happening; don't freeze the page.
+  const op = async (b, label) => {
+    const t0 = Date.now(); const what = label || b.op;
+    const el = $("#bsave"); const set = (h) => { if (el) el.innerHTML = h; };
+    set(`<span class="spin"></span> ${esc(what)}…`);
+    let x; try { x = await post("/api/beads/op", { db, id, ...b }); } catch (e) { x = { ok: false, error: String(e) }; }
+    const secs = ((Date.now() - t0) / 1000).toFixed(1);
+    set(x.ok ? `<span class="ok">${esc(what)} ✓ ${secs}s</span>` : `<span class="bad">${esc(what)} failed: ${esc(x.error || "")}</span>`);
+    if (x.ok) setTimeout(() => { const e2 = $("#bsave"); if (e2 && /✓/.test(e2.textContent)) e2.innerHTML = ""; }, 4000);
+    toast(x.ok ? `${what} ✓${x.notified ? " · lane notified" : ""}` : `failed: ${x.error}`);
+    if (x.ok) announce(id);
+    return x;
+  };
+  $("#fcm").onsubmit = async (e) => {
+    e.preventDefault(); const t = $("#ctext").value.trim(); if (!t) return;
+    const node = document.createElement("div"); node.className = "cmt";
+    node.innerHTML = `<div class="small mut">you · ${esc(new Date().toISOString().slice(0, 16).replace("T", " "))} · sending…</div>${esc(t)}`;
+    $("#ctext").value = ""; const anchor = $("#fcm"); anchor.after(node);
+    const r = await op({ op: "comment", text: t }, "comment");
+    if (r.ok) showBead(id, true); else { node.remove(); $("#ctext").value = t; }
+  };
+  $("#fupd").onsubmit = async (e) => {
+    e.preventDefault(); const f = new FormData(e.target), b = { op: "update" };
+    let st = f.get("status"); if (+f.get("priority") !== i.priority) b.priority = f.get("priority"); if ((f.get("assignee") || "") !== (i.assignee || "")) b.assignee = f.get("assignee");
+    if (st !== i.status) {
+      if (st === "closed") { const why = prompt("Close reason", "closed by Paul"); if (why === null) return; await op({ op: "close", reason: why }); st = null; }
+      else if (i.status === "closed") { await op({ op: "reopen" }); if (st === "open") st = null; }
+      if (st) b.status = st;
+    }
+    if (Object.keys(b).length > 1 || st !== i.status) {
+      const optimistic = { ...i, ...(b.status ? { status: b.status } : {}), ...(b.priority !== undefined ? { priority: +b.priority } : {}), ...(b.assignee !== undefined ? { assignee: b.assignee } : {}) };
+      const pill = $("#bstagepill"); if (pill) { const g = stage(optimistic); pill.textContent = STAGE_LABEL[g]; pill.title = STAGE_HELP[g]; }
+      const r = await op(b, "save");
+      if (!r.ok || document.activeElement?.tagName !== "TEXTAREA") showBead(id, true);
+    } else toast("no changes");
+  };
+}
+
+$("#theme").onclick = () => window.__setTheme(document.documentElement.getAttribute("data-theme") === "light" ? "black" : "light");
+route = parseRoute(); if (route.lane) sel = route.lane;
+refresh().then(render); setInterval(refresh, 10000);
+setInterval(() => { if (!document.hidden && route.page === "bead" && !beadDirty()) showBead(route.id, true); }, 60000);
+</script>
+</body></html>

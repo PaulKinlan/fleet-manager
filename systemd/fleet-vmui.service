@@ -1,0 +1,15 @@
+[Unit]
+Description=fleet VM UI (this VM's lanes, beads, checks; https://<vm>.exe.xyz/)
+After=network-online.target fleet-inbox.service
+
+[Service]
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODEDIR@/node @HOME@/fleet/vmui/server.mjs
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=fleet-disk-hygiene (git objects, check store, evidence retention)
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@GROUP@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@HOME@/fleet/bin/fleet-disk-hygiene --quiet
+Nice=10
+IOSchedulingClass=idle

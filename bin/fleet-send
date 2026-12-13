@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# fleet-send <vm> [lane] <text | ->
+#   Send a message to a pi lane on another fleet VM (or this one). The sender lane is $FLEET_LANE.
+#   Transport, in order: a signed VM token (hub mints them; project VMs hold a 30-day token for the hub
+#   in ~/.fleet/tokens/<vm>), then the exe.dev peer integration fl-<vm> as a fallback.
+# Examples:
+#   fleet-send fleet-manager coord "voicebox: bead vb-12 MERGED at abc123"
+#   fleet-send voicebox "Please pick up issue #42"     # lane defaults to coord
+#   echo "long report" | fleet-send fleet-manager coord -
+set -euo pipefail
+orig_inbox_port=${FLEET_INBOX_PORT:-}
+source "$HOME/fleet/fleet.conf"; [ -f "$HOME/.fleet/local.conf" ] && source "$HOME/.fleet/local.conf"
+[ -n "$orig_inbox_port" ] && FLEET_INBOX_PORT="$orig_inbox_port"
+[ $# -ge 2 ] || { sed -n 2,9p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+vm=$1; shift
+if [ $# -ge 2 ]; then lane=$1; shift; else lane=coord; fi
+text=$1; [ "$text" = "-" ] && text=$(cat)
+self=${FLEET_VM:-$(hostname -s)}
+client_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null || echo "$$-$(date +%s%N)")
+body=$(jq -nc --arg to "$lane" --arg fl "${FLEET_LANE:-cli}" --arg t "$text" --arg cid "$client_id" '{to:$to,from_lane:$fl,text:$t,client_id:$cid}')
+
+post() { # url [auth-header]
+  local args=(-sS --max-time 30 -X POST -H 'content-type: application/json' --data-binary "$body" -w '\n%{http_code}')
+  [ -n "${2:-}" ] && args+=(-H "$2")
+  curl "${args[@]}" "$1" 2>/dev/null || printf '\n000'
+}
+
+tok=""
+if [ "$vm" != "$self" ]; then
+  if [ -f "$HOME/.fleet/tokens/$vm" ]; then tok=$(cat "$HOME/.fleet/tokens/$vm")
+  elif [ -f "$HOME/.ssh/exe_dev_api" ] && [ -x "$HOME/fleet/bin/fleet" ]; then
+    tok=$("$HOME/fleet/bin/fleet" vm-token "$vm" 300 "{\"fleet_vm\":\"$self\"}"); fi
+fi
+
+if [ "$vm" = "$self" ]; then out=$(post "http://localhost:$FLEET_INBOX_PORT/msg")
+else
+  out=""; code=000
+  if [ -n "$tok" ]; then out=$(post "https://$vm.exe.xyz:$FLEET_INBOX_PORT/msg" "X-Exedev-Authorization: Bearer $tok"); fi
+  code=${out##*$'\n'}
+  if [ "$code" != 202 ] && [ "$code" != 200 ] && [ "$code" != 404 ] && [ "$code" != 400 ] && [ "$code" != 422 ]; then  # 422 = refused by policy: final
+    out=$(post "https://fl-$vm.int.exe.xyz/msg")          # peer-integration fallback
+  fi
+fi
+code=${out##*$'\n'}; resp=${out%$'\n'*}
+echo "$resp"
+[ "$code" = 422 ] && { echo "fleet-send: refused by $vm's inbox: $(echo "$resp" | jq -r '.error // empty' 2>/dev/null)" >&2; exit 1; }
+[ "$code" = 422 ] && { echo "fleet-send: refused by $vm's inbox: $(echo "$resp" | jq -r '.error // empty' 2>/dev/null)" >&2; exit 1; }
+[ "$code" = 202 ] || [ "$code" = 200 ] || { echo "fleet-send: $vm unreachable or rejected (HTTP $code)" >&2; exit 1; }
+# Warn if message was not delivered and not queued for digest (fleet-vz22)
+if echo "$resp" | jq -e '.delivered == false and (.digested // false) == false' >/dev/null 2>&1; then
+  echo "fleet-send: warning: message was NOT delivered (lane not ready or offline; not queued)" >&2
+fi

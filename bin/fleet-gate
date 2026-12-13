@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# fleet-gate <name> [-t seconds] -- <command...>
+#   Run a long gate (test suite, build, browser check) in the background, through the VM's heavy-job
+#   queue, with a hard bound (timeout -k). When it finishes, YOUR LANE IS WOKEN with a "[gate]" message
+#   carrying the exit code and the log tail. So: start it, then END YOUR TURN (or do other work).
+#   Never poll it with sleep loops: each poll is a paid model turn on a starved CPU.
+#   Files: /tmp/$FLEET_LANE-<name>.{log,exit,pid}. Exit 124/137/143 = killed by the bound (not a verdict).
+set -uo pipefail
+name=${1:?name}; shift; t=1800
+[ "${1:-}" = -t ] && { t=$2; shift 2; }
+[ "${1:-}" = -- ] && shift
+[ $# -gt 0 ] || { sed -n 2,8p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+lane=${FLEET_LANE:?FLEET_LANE not set}; base="/tmp/$lane-$name"
+rm -f "$base.exit"; cmd=$(printf '%q ' "$@")
+setsid nohup bash -c '
+  base=$1; lane=$2; name=$3; t=$4; cmd=$5; dir=$6
+  start=$(date +%s)
+  cd "$dir" || exit 1
+  set -m
+  job_pid=""
+  attempt=1; pre=""
+
+  finish() {
+    local rc=$1
+    echo "$rc" > "$base.exit"
+    local tail
+    tail=$(tail -c 1500 "$base.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g")
+    local body
+    body=$(jq -nc --arg to "$lane" --arg t "[gate] '\''$name'\'' finished: exit $rc after $(( $(date +%s) - start ))s$pre$( [ "$rc" = 124 ] || [ "$rc" = 137 ] || [ "$rc" = 143 ] && [ -z "$pre" ] && echo " (KILLED by the ${t}s bound: not a pass or fail)"). Log: $base.log. Tail:
+$tail" '\''{to:$to,from_lane:"gate",text:$t}'\'')
+    curl -s -m 20 -X POST -H "content-type: application/json" --data-binary "$body" "http://localhost:${FLEET_INBOX_PORT:-7777}/msg" >/dev/null
+  }
+
+  sweep_group() {
+    local pg=$1
+    [ -n "$pg" ] || return 0
+    kill -TERM -"$pg" 2>/dev/null
+    local i=0
+    while kill -0 -"$pg" 2>/dev/null && [ $i -lt 10 ]; do
+      sleep 0.1; i=$((i+1))
+    done
+    kill -KILL -"$pg" 2>/dev/null
+  }
+
+  on_term() {
+    trap - TERM
+    sweep_group "$job_pid"
+    finish 143
+    exit 143
+  }
+  trap on_term TERM
+
+  # PREEMPTION (fleet-uhxq, fleet-ejdw). fleet-heavy stops an implementer job process group when a
+  # merger ticket arrives, and leaves a marker named for the stopped process group.
+  # The wrapper runs in its own process group (isolated via set -m from the job) and traps SIGTERM,
+  # so preemption signals only the heavy job tree. The wrapper catches the preemption marker, logs
+  # it, retries once, and notifies the lane.
+  hdir=${FLEET_HEAVY_DIR:-/tmp/fleet-heavy}
+  > "$base.log"
+  while :; do
+    rm -f "$hdir/preempted.$$" "$hdir/preempted.${job_pid:-0}"
+    eval "fleet-heavy timeout --foreground -k 30 \"\$t\" $cmd >> \"\$base.log\" 2>&1 &"
+    job_pid=$!
+    wait "$job_pid"
+    rc=$?
+
+    # Clean up any surviving descendants in the job process group (e.g. timeout --foreground
+    # timed out and left grandchildren running, or command backgrounded a worker)
+    if [ "$rc" -ne 0 ] || kill -0 -"$job_pid" 2>/dev/null; then
+      sweep_group "$job_pid"
+    fi
+
+    if [ -e "$hdir/preempted.$job_pid" ] || [ -e "$hdir/preempted.$$" ]; then
+      rm -f "$hdir/preempted.$job_pid" "$hdir/preempted.$$"
+      pre=" [preempted by a priority job]"
+      if [ "$attempt" -le 1 ]; then
+        echo "fleet-heavy: preempted for the merger; requeueing $name (attempt 2)" >> "$base.log"
+        attempt=2; sleep 5; continue
+      fi
+    fi
+    break
+  done
+  rm -f "$hdir/preempted.$job_pid" "$hdir/preempted.$$"
+  trap - TERM
+  finish "$rc"
+' _ "$base" "$lane" "$name" "$t" "$cmd" "$PWD" >/dev/null 2>&1 &
+echo $! > "$base.pid"
+echo "fleet-gate: '$name' started (pid $!, bound ${t}s). You'll get a [gate] message when it finishes. End your turn now; don't poll."

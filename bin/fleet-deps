@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# fleet-deps — give this worktree its node_modules as cheaply as possible.
+#
+# A per-VM store keyed by the lockfile: ~/.cache/fleet-deps/<sha256(lockfile + node version)>/node_modules.
+#   - store hit  -> hard-link copy into the worktree (`cp -al`: seconds, no network, ~no extra disk)
+#   - store miss -> build it ONCE (npm ci --prefer-offline, using the shared ~/.npm cache), then link
+# So `npm ci` runs once per distinct lockfile per VM, not once per worktree/lane/rerun. Concurrent
+# callers for the same lockfile wait for the one build (flock). Old store entries (unused 7 days) are pruned.
+# Caveat: files are hard links shared with the store; tools that rewrite files INSIDE node_modules in place
+# would change the store too. Store files are made read-only so such a tool fails loudly instead.
+# deno projects need nothing (DENO_DIR is a global cache already).
+#   fleet-deps [--force]   (--force: rebuild this worktree's node_modules from the store)
+set -uo pipefail
+top=$(git rev-parse --show-toplevel 2>/dev/null) || top=$PWD; cd "$top"
+[ -f package.json ] || exit 0
+lock=""; for f in package-lock.json npm-shrinkwrap.json; do [ -f "$f" ] && lock=$f && break; done
+if [ -z "$lock" ]; then [ -d node_modules ] && exit 0; exec npm install --no-audit --no-fund --prefer-offline; fi   # no lockfile: nothing to key on
+S="$HOME/.cache/fleet-deps"; mkdir -p "$S"
+key=$( { cat "$lock" package.json; node --version; } | sha256sum | cut -c1-24)
+entry="$S/$key"
+[ "${1:-}" = --force ] && rm -rf node_modules
+# up to date already (linked from this exact store entry)?
+if [ -d node_modules ] && [ "$(cat node_modules/.fleet-deps-key 2>/dev/null)" = "$key" ]; then
+  [ -f "$entry/.ok" ] && touch "$entry/.ok" 2>/dev/null || true
+  exit 0
+fi
+# a node_modules we didn't create (someone ran npm install by hand): leave it alone unless --force
+[ -d node_modules ] && [ ! -f node_modules/.fleet-deps-key ] && exit 0
+rm -rf node_modules
+exec 9>"$S/$key.lock"; flock 9
+if [ ! -f "$entry/.ok" ]; then
+  rm -rf "$entry" "$entry.tmp"; mkdir -p "$entry.tmp"
+  cp "$lock" package.json "$entry.tmp/"; [ -f .npmrc ] && cp .npmrc "$entry.tmp/"
+  echo "fleet-deps: building store entry $key (npm ci, once per lockfile)"
+  ( cd "$entry.tmp" && nice -n 10 npm ci --no-audit --no-fund --prefer-offline ) || { rm -rf "$entry.tmp"; echo "fleet-deps: npm ci failed; falling back to a local install" >&2; flock -u 9; exec npm ci --no-audit --no-fund --prefer-offline; }
+  find "$entry.tmp/node_modules" -type f -exec chmod a-w {} + 2>/dev/null
+  mv "$entry.tmp" "$entry"; touch "$entry/.ok"
+fi
+touch "$entry/.ok"   # last-used
+cp -al "$entry/node_modules" node_modules && echo "$key" > node_modules/.fleet-deps-key && echo "fleet-deps: node_modules linked from store $key"
+flock -u 9
+# prune entries unused for 7 days (not the one we just used)
+find "$S" -maxdepth 2 -name .ok -mtime +7 2>/dev/null | while read -r ok; do d=$(dirname "$ok"); [ "$d" != "$entry" ] && chmod -R u+w "$d" && rm -rf "$d"; done
+# SIZE CEILING (fleet-jut1). The age prune above is not a bound: a busy week pins many distinct lockfiles
+# at once and nothing collects them, which is how this store reached 1.1G and became the largest single
+# consumer on chrome-agent-platform - 600MB of the 25G filesystem consumed in ten minutes on 2026-10-09.
+# Eviction here is SAFE and needs no liveness check, because a worktree does not COPY the store, it HARD
+# LINKS it: removing a store entry drops one link and every worktree keeps its files. So the ceiling can
+# be enforced unconditionally, with two guards - never the entry we just used, and never one touched in
+# the last 3 hours, so a store being populated right now is not torn out from under a concurrent build.
+CEIL=${FLEET_DEPS_MAX_MB:-1200}
+cur=$(du -sm "$S" 2>/dev/null | cut -f1); cur=${cur:-0}
+if [ "$cur" -gt "$CEIL" ]; then
+  echo "fleet-deps: store is ${cur}MB, over the ${CEIL}MB ceiling; evicting oldest entries" >&2
+  for ok in $(find "$S" -maxdepth 2 -name .ok -mmin +180 -printf '%T@ %p\n' 2>/dev/null | sort -n | awk '{print $2}'); do
+    d=$(dirname "$ok"); [ "$d" = "$entry" ] && continue
+    chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"
+    cur=$(du -sm "$S" 2>/dev/null | cut -f1); cur=${cur:-0}
+    [ "$cur" -le "$CEIL" ] && break
+  done
+  echo "fleet-deps: store now ${cur}MB" >&2
+fi
+exit 0

@@ -1,0 +1,7 @@
+[Unit]
+Description=Mirror the canonical project checkout to origin
+
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=/bin/bash @HOME@/fleet/remote/sync-canonical.sh

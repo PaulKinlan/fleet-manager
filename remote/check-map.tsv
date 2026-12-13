@@ -1,0 +1,163 @@
+# check-map.tsv — changed path -> the suites that must run (fleet-1ojy.7).
+#
+# Format, DEFINED (parsed strictly by remote/fast-gate.sh - fleet-y2r0): TAB-separated fields.
+#   field 1   a shell glob matched against a changed path. It is a case pattern, so * crosses /.
+#   field 2   the suites to run, as SPACE-separated basenames - or exactly <the suite itself> on its own,
+#             meaning "run the changed file as its own suite".
+#   field 3+  ignored.
+# Comments are WHOLE LINES beginning with '#'; an inline # in field 2 is a format error, not a comment.
+# ALL matching rows are used (they accumulate, fleet-w7so); put specific patterns above general ones.
+#
+# A row is MALFORMED, and is reported as unmapped so the gate fails loudly, when:
+#   * field 2 is empty, or
+#   * it mixes <the suite itself> with explicit suite names, or
+#   * it names a suite that does not exist.
+# The last check is the important one: a gate that selects a suite which is not there SKIPS it and still
+# reports success. Three defects lived in this map's parser before the format was written down here - the
+# placeholder beating an explicit row, a trailing comment becoming part of a name, and a space-separated
+# list being concatenated - so the format is now stated rather than inferred from the existing rows.
+#
+# WHY THIS FILE EXISTS: the fleet repo had no fast gate at all, so every change - a one-line role tweak, a
+# README fix - paid the whole 148 s (median) full gate on the fleet's 2-vCPU hub, and 85% of that time was
+# lanes that are not the merger (measured 2026-07-11 in fleet-1ojy.7). A lane's gate should cost what its
+# change can affect.
+#
+# The rule: if a changed path matches NO line below, the gate FAILS LOUDLY rather than running nothing.
+# A silent no-op gate is a false green (docs/speed.md R5), and an unmapped file is a signal that this map
+# needs a line, not that the change is safe.
+#
+# --- the gate tooling itself: the suites that exercise it
+remote/fast-gate.sh	fleet-check-scope fast-gate-map
+remote/check-map.tsv	fleet-check-scope fast-gate-map
+tests/coverage-contract.json	check-log-retention fast-gate-map
+bin/bd	bd-guard bd-shim bd-worktree-decoy
+bin/fleet-hook-role-guard.sh	provision-reviewer-hooks
+bin/fleet-check	provision-guard fleet-check-scope fleet-check-worker-quoting fleet-gate-check producer-verdict fleet-check-command-preflight
+bin/fleet-install-check-conf	fleet-install-check-conf
+bin/fleet-fallback-guard	fleet-fallback-guard
+bin/fleet-budget	fleet-budget
+bin/fleet-deps	fleet-deps
+bin/fleet-spool-reap	fleet-spool-reap
+bin/fleet-tmp-clean	fleet-tmp-clean
+bin/fleet-verdict	stage4
+bin/fleet-verdict-words.sh	fleet-land-message review-cadence
+bin/fleet-disk-hygiene	disk-hygiene disk-hygiene-home disk-hygiene-health fleet-heavy-markers
+bin/fleet-path-idle.py	fleet-tmp-clean disk-hygiene-health disk-hygiene
+bin/fleet-gate-check.sh	fleet-gate-check
+remote/check-command.py	fleet-check-command-preflight
+remote/check-conf-atomic.sh	fleet-install-check-conf fleet-bootstrap-check-conf
+bin/fleet-heavy	watchdog-drivers fleet-gate-check kill-targets
+bin/lib/*	kill-targets
+bin/fleet-model-audit	fleet-model-audit
+bin/fleet-park	fleet-park
+bin/fleet-defect	inbox-policy
+bin/fleet-send	inbox-delivery lanes-send-stdin
+bin/fleet	provision project-template lanes fleet-ask-record fleet-check-scope fleet-bootstrap-check-conf stage3
+bin/fleet-env	fleet-env fleet-env-loader
+bin/fleet-land-message	fleet-land-message fleet-land-gate-coverage
+tests/fixtures/fleet-3g7jd-review-comment.txt	fleet-land-message
+bin/fleet-verdict-words.sh	fleet-land-message
+bin/fleet-close-landed	fleet-close-landed
+bin/claude-login-flow.py	claude-login-flow
+remote/lanes.sh	lanes lanes-spawn-failure fleet-check-scope watchdog-drivers lanes-send-stdin
+remote/impl-model.sh	impl-model lanes
+tests/impl-model.test.sh	impl-model
+remote/run-lane.sh	lanes lanes-spawn-failure
+# Disk hygiene changes to these shared entrypoints are exercised by the focused installed-unit
+# health fixture; full provision/hub-tick/sync suites run once on the merger's union (docs/speed.md).
+remote/provision.sh	provision-guard disk-hygiene-health provision-reviewer-hooks
+remote/install-hook-role-guard.py	provision-reviewer-hooks
+remote/disk-hygiene-health.sh	disk-hygiene-health
+remote/hub-setup.sh	hub-setup disk-hygiene-health
+remote/hub-tick.sh	hub-tick disk-hygiene-health
+remote/sync-canonical.sh	sync-canonical disk-hygiene-health
+remote/lane-host.mjs	lane-host-guard lane-host-turns lane-host-turns-behavioural lane-record
+remote/auth-broker.sh	auth-broker
+remote/pick-model.sh	lanes pick-model-crossfamily subagent-cooldown quota-horizon
+bin/fleet-muse-msp	muse
+fleet.conf	fleet-env-loader lanes
+remote/muse-cred.sh	muse auth-broker
+remote/muse-msp.mjs	muse
+remote/muse.sh	muse
+remote/pi-config.sh	hub-setup
+tests/lib/fake-muse-host.mjs	muse
+tests/muse-live.sh	muse
+remote/muse-fresh.sh	muse
+remote/review-cadence.sh	review-cadence
+remote/factory-nightly.sh	factory-nightly-path factory-nightly-pins tool-pins
+remote/headless-lanes.sh	tool-pins
+remote/vmui-install.sh	tool-pins
+remote/identity-check.sh	identity-check
+remote/lane-record.mjs	lane-record
+remote/pick-model.sh	lanes pick-model-crossfamily
+remote/prompt-guard.mjs	prompt-injection
+remote/prune-landed.sh	prune-landed
+remote/quota-horizon.mjs	quota-horizon
+remote/reaper.mjs	reaper cgroup-containment
+remote/run-lane.sh	relay-native subagent-cooldown
+remote/check-coverage.py	fleet-gate-check check-coverage
+remote/producer-verdict.py	producer-verdict check-log-retention
+remote/check-log-retention.py	check-log-retention
+inbox/rollup.mjs	usage-explorer http-authz inbox-delivery dashboard-smoke
+inbox/*	http-authz inbox-delivery inbox-policy dashboard-smoke
+# fleet-74z1e: status.mjs publishes lane session presence; the suite drives the real status() against a
+# fixture HOME and a fake host socket, so the publisher and its consumer's input shape are both pinned.
+inbox/status.mjs	http-authz inbox-delivery inbox-policy dashboard-smoke lane-session-presence
+watchdog/pool-scale.mjs	pool-scale
+watchdog/*	watchdog-smoke watchdog-drivers coord-turn-budget
+# remote/model-policy.sh enforces FLEET_MODEL_ONLY / FLEET_MODEL_DENY on every VM (Paul, 2026-10-19).
+# Its suite was on disk and mapped to nothing, so it had never run in a gate (fleet-6izsg).
+remote/model-policy.sh	model-policy
+tests/model-policy.test.sh	model-policy
+dashboard/usage-explorer.mjs	usage-explorer dashboard-smoke
+dashboard/usage-archive.mjs	usage-archive dashboard-smoke
+archive/*	usage-archive dashboard-smoke
+dashboard/*	dashboard-smoke
+vmui/*	dashboard-smoke
+sdk-host/*	watchdog-smoke sdk-host-shutdown failover-preflight sdk-host-package-exports fleet-fallback-guard
+roles/*.md	lessons review-cadence
+roles/lessons.md	lessons
+tests/lessons*	lessons
+AGENTS.md	lessons
+README.md	lessons
+SECURITY.md	lessons
+LICENSE	lessons
+docs/*	lessons
+templates/*	project-template project-template-kinds
+tools/check.conf	fleet-install-check-conf
+# Keep new d* units unmapped until they have an explicit regression; disk-hygiene has its own fixture.
+systemd/fleet-[a-c]*	provision
+systemd/fleet-dashboard.service	provision
+systemd/fleet-disk-hygiene.*	disk-hygiene-health
+systemd/fleet-[e-z]*	provision
+# the shared root preamble: a changed preamble runs its own suite
+tests/lib/root.sh	fleet-test-root
+# NOTE (fleet-y2r0): there is deliberately NO catch-all 'tests/*' row here. A changed SUITE is already
+# handled before this map is read (the runner adds it itself), and a catch-all row would invent suite names
+# for every other changed file under tests/ - which is how a row can exist, be skipped, and still report
+# success. Any other path under tests/ that changes and matches no row now FAILS LOUDLY, which is the map's
+# documented intent: an unmapped file is a signal that this map needs a line.
+# DELIBERATE FAST-TIER OMISSIONS:
+# Suites that run exclusively on the merger's full gate due to fast tier runtime budget (docs/speed.md R2).
+#   omitted-from-fast: fleet-check-tree-stability (fleet-5hh7: bin/fleet-check tier already has 165s fleet-gate-check, budget is 180s; tracked on fleet-d000)
+
+.fleet/coverage-contract.json	check-coverage
+bin/fleet-canon-check	fleet-canon-check
+remote/canon-claims.tsv	fleet-canon-check
+remote/pi-login-flow.mjs	pi-login-flow
+remote/dispatch.mjs	dispatch merge-queue milestone-branch
+remote/dispatch.sh	dispatch
+remote/merge-queue.mjs	merge-queue
+remote/hub-cmd.mjs	hub-cmd milestone-branch
+remote/workflow.mjs	workflow-blueprint
+remote/context-pack.mjs	workflow-blueprint
+remote/milestone-branch.mjs	milestone-branch
+remote/runner-host.mjs	runner-host
+remote/snapshot-base.sh	provision
+remote/runners/*	agent-runners
+fleetd/*	fleetd fleet-worker
+remote/gh-watch.sh	beads-off
+roles/overlays/*	beads-off
+roles/lean/*	lessons dispatch
+.github/*	lessons
+tests/toolchain-set.test.sh	toolchain-set

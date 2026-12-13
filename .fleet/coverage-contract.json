@@ -1,0 +1,42 @@
+{
+  "remote/run-lane.sh": [
+    "tests/lanes.test.sh",
+    "tests/lanes-spawn-failure.test.sh"
+  ],
+  "remote/producer-verdict.py": [
+    "tests/producer-verdict.test.sh"
+  ],
+  "bin/fleet-hook-role-guard.sh": [
+    "tests/provision-reviewer-hooks.test.sh"
+  ],
+  "remote/install-hook-role-guard.py": [
+    "tests/provision-reviewer-hooks.test.sh"
+  ],
+  "inbox/status.mjs": [
+    "tests/lane-session-presence.test.sh"
+  ],
+  "watchdog/watchdog.mjs": [
+    "tests/watchdog-smoke.test.sh",
+    "tests/watchdog-drivers.test.sh"
+  ],
+  "remote/provision.sh": [
+    "tests/provision.test.sh",
+    "tests/provision-reviewer-hooks.test.sh"
+  ],
+  "bin/fleet-verdict-words.sh": [
+    "tests/fleet-land-message.test.sh",
+    "tests/review-cadence.test.sh"
+  ],
+  "sdk-host/*": [
+    "tests/sdk-host-shutdown.test.sh"
+  ],
+  "remote/lane-record.mjs": [
+    "tests/lane-record.test.sh"
+  ],
+  "remote/lane-host.mjs": [
+    "tests/lane-host-guard.test.sh",
+    "tests/lane-host-turns.test.sh",
+    "tests/lane-host-turns-behavioural.test.sh",
+    "tests/lane-record.test.sh"
+  ]
+}

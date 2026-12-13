@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# fleet-spool-reap - reap /tmp dolt noms-block-store spools that NOTHING HOLDS, one entry at a time.
+#
+# fleet-2jgv8. The writer is fleet-universal: `bd dolt push`/`pull` writes `/tmp/nbs-spool-*` block store
+# spools, and the churn is enormous (measured on chrome-agent-platform: 1,305 files / 2,045 MB, 246 files
+# created-and-removed every 10-15 s; on the hub: 518 such directories totalling 926 MB before anyone knew what
+# wrote them). The cleanup that existed was a PER-VM script whose liveness precondition was a blanket
+# `pgrep -f 'bd|dolt|git-fetch|git-remote'` - i.e. "is ANY producer running anywhere on this machine". On a
+# fleet VM lanes push and pull beads nearly continuously, so that predicate is almost always TRUE and the reaper
+# aborted with zero deletions: an evidence-based cleanup that never fires is indistinguishable from no cleanup,
+# until the disk fills.
+#
+# So: PER-FILE LIVENESS, and no pgrep anywhere in this file. Everything below is shaped by one rule - **a holder
+# must never be missed**, because this tool's whole reason to exist is not deleting something in use. Three
+# measured defects in earlier versions of this file, all the same class, all found by trying to break it:
+#
+#   1. `fuser -s DIR` does not see a process holding `DIR/file` - it reports the directory itself. A directory
+#      must be decided by a RECURSIVE check.
+#   2. An UNNORMALISED root ("/tmp//x", "./x", "x/") made every held entry look unheld, because the candidate was
+#      compared against `readlink` output (always canonical) as a string prefix. Normalise the root once, and
+#      make an uncertain match return HELD rather than NOT HELD (fleet-r256g).
+#   3. Forking `readlink` per fd per candidate cost 1m49s of a full core for 100 entries (~9 minutes at the
+#      default --max 500) on a 2-vCPU box whose heavy queue is exactly what this tool competes with
+#      (fleet-uli87). One `ls -l` per candidate now builds the whole open-fd list, and each candidate is a
+#      lookup in it.
+#
+# An entry is reaped only when an instrument is CONFIDENT it is unheld. "I could not tell" is not "unheld": it
+# is HELD, and it is counted separately so a future no-op is loud instead of silent.
+#
+# SAFETY: dry run is the default. Deleting requires --apply.
+usage() {
+  cat <<'EOF'
+usage: fleet-spool-reap [options]
+
+  --apply            actually remove the unheld entries (default: dry run, report only)
+  --root DIR         where to look (default /tmp; normalised to a canonical path)
+  --glob PATTERN     entry name pattern (default 'nbs-spool-*')
+  --max-age SECONDS  leave entries younger than this alone (default 120; 0 disables the guard)
+  --max N            examine at most N entries per run (default 500)
+  --quiet            only the summary line
+  -h, --help         this text
+
+Exit status: 0 ran (whether or not anything was reaped), 2 refused (no liveness test, or a root that cannot be
+resolved - a typo must never read as "nothing to do"), 64 usage.
+EOF
+}
+
+set -u
+ROOT=/tmp
+GLOB='nbs-spool-*'
+MAX_AGE=120
+MAX=500
+APPLY=0
+QUIET=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --root) ROOT=${2:?--root needs a directory}; shift ;;
+    --glob) GLOB=${2:?--glob needs a pattern}; shift ;;
+    --max-age) MAX_AGE=${2:?--max-age needs seconds}; shift ;;
+    --max) MAX=${2:?--max needs a number}; shift ;;
+    --quiet) QUIET=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "fleet-spool-reap: unknown argument: $1" >&2; usage >&2; exit 64 ;;
+  esac
+  shift
+done
+
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
+
+# NORMALISE THE ROOT ONCE (fleet-r256g). Every liveness decision is a comparison between a candidate path and a
+# `readlink` target, and readlink always returns a canonical path; an unnormalised root made every held entry
+# look unheld, which deletes exactly what this tool must never delete. A root that cannot be resolved is a
+# REFUSAL, not an empty result: a typo must not read as "nothing to do".
+ROOT_RAW=$ROOT
+if [ ! -d "$ROOT" ]; then
+  echo "fleet-spool-reap: REFUSING: root '$ROOT_RAW' is not a directory. A root that does not exist is far more likely to be a typo than an empty spool directory, and deleting nothing while saying so would hide it." >&2
+  exit 2
+fi
+ROOT=$(cd "$ROOT" && pwd -P) || { echo "fleet-spool-reap: REFUSING: cannot resolve root '$ROOT_RAW' to a canonical path." >&2; exit 2; }
+
+# INSTRUMENTS. fuser(1)/lsof(1) where present, a /proc scan always (it needs no package and reads the same kernel
+# truth: every open fd is a symlink under /proc/<pid>/fd). Which one is AVAILABLE is reported; which one DECIDES
+# is reported too, because "liveness=proc" while /proc is unreadable is the instrument lying (fleet-uli87).
+HAVE_FUSER=0; HAVE_LSOF=0; HAVE_PROC=0
+command -v fuser >/dev/null 2>&1 && HAVE_FUSER=1
+command -v lsof >/dev/null 2>&1 && HAVE_LSOF=1
+[ -r /proc/self/fd ] && HAVE_PROC=1
+# TEST SEAM: the refusal below is the best property in this file and an unreachable refusal is an assumption.
+# It can only ever REMOVE instruments, so it can never make the tool delete something it otherwise would not.
+if [ "${FLEET_SPOOL_REAP_FORCE_NO_INSTRUMENT:-0}" = 1 ]; then
+  HAVE_FUSER=0; HAVE_LSOF=0; HAVE_PROC=0
+  echo "fleet-spool-reap: TEST SEAM FLEET_SPOOL_REAP_FORCE_NO_INSTRUMENT=1 - pretending no liveness test exists" >&2
+fi
+INSTRUMENTS="none"
+[ "$HAVE_PROC" = 1 ] && INSTRUMENTS="proc"
+[ "$HAVE_FUSER" = 1 ] && INSTRUMENTS="$INSTRUMENTS+fuser"
+[ "$HAVE_LSOF" = 1 ] && INSTRUMENTS="$INSTRUMENTS+lsof"
+if [ "$HAVE_FUSER" = 0 ] && [ "$HAVE_LSOF" = 0 ] && [ "$HAVE_PROC" = 0 ]; then
+  echo "fleet-spool-reap: REFUSING: no liveness test available (no fuser, no lsof, no readable /proc). A reaper that cannot ask whether an entry is held must not delete anything - that is how the blanket-pgrep version failed, in the other direction." >&2
+  exit 2
+fi
+DECIDED_BY="$INSTRUMENTS"
+
+# ONE SNAPSHOT OF EVERY OPEN FD, refreshed per candidate (fleet-uli87). `ls -l /proc/*/fd/*` follows the symlinks
+# for us and prints "target"; the kernel appends " (deleted)" to an unlinked-but-open file, so the suffix is
+# stripped once here rather than in every comparison. Two processes per candidate instead of one fork per fd.
+FDS=""
+decided_by() { DECIDED_BY="$1"; }
+snapshot_fds() {
+  [ "$HAVE_PROC" = 1 ] || return 2
+  local tmp=${FDS:-}
+  FDS=$(mktemp "${TMPDIR:-/tmp}/fleet-spool-reap.fds.$$.XXXX") || { FDS=""; return 2; }
+  [ -n "$tmp" ] && rm -f "$tmp"
+  if ! ls -l /proc/[0-9]*/fd/ 2>/dev/null | sed -n 's/.* -> //p' | sed 's/ (deleted)$//' > "$FDS" 2>/dev/null; then
+    rm -f "$FDS"; FDS=""; return 2
+  fi
+  [ -s "$FDS" ] || { rm -f "$FDS"; FDS=""; return 2; }   # an empty list means the scan failed, not that nothing is open
+  return 0
+}
+
+# LOOKUP, NOT A FORK PER FD. Returns 0 held, 1 confidently free, 2 uncertain (never "free": uncertainty is a
+# holder as far as deletion is concerned, and it is counted so it cannot hide).
+proc_held() {
+  local p=$1
+  [ -n "$FDS" ] || return 2
+  if grep -Fqx -- "$p" "$FDS" 2>/dev/null; then return 0; fi        # the entry itself is an open target
+  if grep -qF -- "$p/" "$FDS" 2>/dev/null; then return 0; fi        # anything under it (recursive by prefix)
+  return 1
+}
+
+held() { # held <path> -> 0 held, 1 confidently free, 2 uncertain
+  local p=$1 rc
+  if [ -d "$p" ]; then
+    # A directory: only a recursive check can see a held file inside it (fuser -s DIR cannot).
+    if [ "$HAVE_PROC" = 1 ]; then
+      snapshot_fds
+      if [ -n "$FDS" ]; then
+        proc_held "$p"; rc=$?
+        if [ "$rc" != 2 ]; then decided_by "proc snapshot"; return "$rc"; fi
+      fi
+    fi
+    if [ "$HAVE_LSOF" = 1 ]; then
+      if timeout 20 lsof +D "$p" >/dev/null 2>&1; then decided_by "lsof +D"; return 0; fi
+      decided_by "lsof +D"; return 1
+    fi
+    if [ "$HAVE_FUSER" = 1 ]; then
+      if timeout 20 fuser -s "$p" >/dev/null 2>&1; then decided_by "fuser"; return 0; fi
+      decided_by "fuser"; return 2
+    fi
+    return 2
+  fi
+  if [ "$HAVE_FUSER" = 1 ]; then
+    if timeout 20 fuser -s "$p" >/dev/null 2>&1; then decided_by "fuser"; return 0; fi
+    decided_by "fuser"; return 1
+  fi
+  if [ "$HAVE_PROC" = 1 ]; then
+    snapshot_fds
+    if [ -n "$FDS" ]; then proc_held "$p"; rc=$?; if [ "$rc" != 2 ]; then decided_by "proc snapshot"; return "$rc"; fi; fi
+  fi
+  if [ "$HAVE_LSOF" = 1 ]; then
+    if timeout 20 lsof -- "$p" >/dev/null 2>&1; then decided_by "lsof"; return 0; fi
+    decided_by "lsof"; return 1
+  fi
+  return 2
+}
+
+now=$(date +%s)
+candidates=0; young=0; held_n=0; uncertain=0; reaped=0; bytes=0; examined=0
+shopt -s nullglob
+for entry in "$ROOT"/$GLOB; do
+  examined=$((examined + 1))
+  [ "$examined" -gt "$MAX" ] && { say "fleet-spool-reap: stopped at --max $MAX entries (more remain)"; break; }
+  [ -e "$entry" ] || continue
+  candidates=$((candidates + 1))
+  if [ "$MAX_AGE" -gt 0 ]; then
+    age=$(( now - $(stat -c %Y "$entry" 2>/dev/null || echo "$now") ))
+    if [ "$age" -lt "$MAX_AGE" ]; then
+      young=$((young + 1)); continue
+    fi
+  fi
+  held "$entry"; rc=$?
+  if [ "$rc" = 0 ]; then
+    held_n=$((held_n + 1)); continue
+  fi
+  if [ "$rc" = 2 ]; then
+    uncertain=$((uncertain + 1))
+    say "fleet-spool-reap: KEPT $entry (could not tell whether it is held: is it open? no instrument could answer, and an uncertain entry is a held entry)"
+    continue
+  fi
+  size=$(du -sk "$entry" 2>/dev/null | awk '{print $1}'); size=${size:-0}
+  bytes=$((bytes + size))
+  if [ "$APPLY" = 1 ]; then
+    if rm -rf -- "$entry" 2>/dev/null; then
+      reaped=$((reaped + 1))
+      say "fleet-spool-reap: reaped $entry (${size}K, unheld, age ${age:-?}s)"
+    else
+      say "fleet-spool-reap: FAILED to remove $entry (kept; check permissions)" >&2
+    fi
+  else
+    reaped=$((reaped + 1))
+    say "fleet-spool-reap: would reap $entry (${size}K, unheld, age ${age:-?}s)"
+  fi
+done
+
+# A REAPER THAT REPORTS NOTHING IS INDISTINGUISHABLE FROM THE NO-OP IT REPLACES. So the summary is always
+# printed, and when nothing is reapable it says WHICH condition stopped it and how many were stopped by each -
+# including "I could not tell", which is its own count rather than being folded into "held".
+action=$([ "$APPLY" = 1 ] && echo reaped || echo 'would reap')
+printf 'fleet-spool-reap: %s %d of %d candidate(s) (%dK), skipped %d held, %d uncertain (kept), %d younger than %ds, instruments=%s decided_by=%s, root=%s glob=%s%s\n' \
+  "$action" "$reaped" "$candidates" "$bytes" "$held_n" "$uncertain" "$young" "$MAX_AGE" "$INSTRUMENTS" "$DECIDED_BY" "$ROOT" "$GLOB" \
+  "$([ "$APPLY" = 1 ] && echo '' || echo ' [dry run]')"
+if [ "$reaped" -eq 0 ]; then
+  if [ "$candidates" -eq 0 ]; then
+    echo "fleet-spool-reap: nothing to do - no entry matched $ROOT/$GLOB (a silent no-op is what this tool exists to replace, so it says so out loud)"
+  else
+    echo "fleet-spool-reap: nothing reapable - $held_n held by a live process, $uncertain uncertain (kept), $young younger than ${MAX_AGE}s; if this repeats while the disk grows, the predicate is wrong again, not the fleet"
+  fi
+fi
+[ -n "$FDS" ] && rm -f "$FDS"
+exit 0

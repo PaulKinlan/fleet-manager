@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly software-factory audit (03:00 UTC)
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+RandomizedDelaySec=20m
+
+[Install]
+WantedBy=timers.target

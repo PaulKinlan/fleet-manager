@@ -1,0 +1,18 @@
+[Unit]
+Description=fleet-worker (unified per-VM heartbeat, cooldown sync, and supervision daemon)
+After=network-online.target fleet-inbox.service
+
+[Service]
+User=@USER@
+Environment=FLEET_VM=@VM@
+Environment=HOME=@HOME@
+Environment=PATH=@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-@HOME@/.fleet/env
+ExecStart=@NODE@ @HOME@/fleet/fleetd/worker.mjs
+Restart=always
+RestartSec=5
+MemoryHigh=20%
+MemoryMax=30%
+
+[Install]
+WantedBy=multi-user.target

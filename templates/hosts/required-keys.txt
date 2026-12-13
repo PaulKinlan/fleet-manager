@@ -1,0 +1,31 @@
+# required-keys.txt — the keys a host profile MUST declare. One per line, `#` starts a comment.
+#
+# SINGLE DEFINITION. Read by three things, and by nothing else:
+#   * bin/fleet (cmd_scaffold)             — the `{{HOST_<KEY>}}` placeholders it substitutes
+#   * tests/project-template.test.sh       — asserts every shipped profile declares all of these
+#   * templates/hosts/README.md            — the prose for each key, checked to match this list
+# Source for "define the vocabulary once and read it from there": `bin/fleet-verdict-words.sh` after
+# `fleet-fudl` — the same word list written out in three components is what made `HOLDS` and `APPROVE`
+# invisible to one tool while another accepted them.
+#
+# Rules a profile's VALUES must obey (checked by tests/project-template.test.sh):
+#   * one line per key; the value is a single-line string with no `"` and no backslash (it is
+#     substituted into JSON and into shell single-quoted strings);
+#   * `<project>` in a value is literal text meaning "this project's name" — it is not substituted.
+id
+runtime
+dev
+build
+static
+test_runner
+test
+deploy
+preview
+rollback
+ci
+secrets
+limits
+checks
+reporting
+skills
+verified

@@ -1,0 +1,10 @@
+*.log
+
+# Beads / Dolt files (keep local-only, never commit to git)
+.beads/
+.dolt/
+*.db
+.beads-credential-key
+*.gate.lock*
+sdk-host/node_modules/
+__pycache__/

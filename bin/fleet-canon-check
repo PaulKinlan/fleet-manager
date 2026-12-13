@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# fleet-canon-check - ask ONE content question about origin/main and get a verdict (fleet-5qipu).
+#
+# WHY THIS IS A PRECISION TOOL AND NOT A SWEEP: the bead that asked for it assumed most
+# `review-failed` beads were already resolved on main by a landing on another branch, so a
+# sweep would clear a boardful of stale labels. The measurement refuted that. So this tool does
+# the one thing the measurement showed was needed: it answers a single declared content question
+# about origin/main, and it makes the INSTRUMENT prove itself before any negative is believed.
+#
+# THE COUNT THAT MATTERS, SO THAT NOBODY RE-DERIVES THE EPIDEMIC: TEN open beads carried the
+# label and FOUR needed a board action, in four DIFFERENT shapes -
+#   * fleet-8f9fs  the defect it names never landed on main at all, so the bead was a redundant
+#                  state-copy of another branch (closed as a duplicate);
+#   * fleet-sdn9   its defect was repaired two days BEFORE the bead was even filed;
+#   * fleet-lk9a   its P1 was fixed on main by a DIFFERENT line, while other parts of the same
+#                  batch are still unlanded (label-only, bead stays open);
+#   * fleet-rw38   its label named a superseded review ROUND, not its finding - the bead stays
+#                  open because the finding is still on main: "round superseded, work not
+#                  finished", a third state that neither `review-failed` nor `reviewed` expresses.
+# The other SIX were correctly labelled with work genuinely outstanding. Four cases out of ten is a
+# real defect, not an epidemic - and a sweep built on the assumed premise would have manufactured
+# six false closures on its way to finding them.
+#
+# WHAT IT DELIBERATELY DOES NOT DO:
+#   * it never writes anything, anywhere - no bd, no git state, no labels, no closures. Every
+#     label and closure decided from its output is a human decision recorded on the bead;
+#   * it never tests ANCESTRY of a named branch as its answer. A bead can be resolved by a
+#     DIFFERENT branch than the one that fixed it, so ancestry would miss exactly the case this
+#     exists to find. `--ancestor <sha>` is available as an opt-in probe and never runs by default;
+#   * it never matches LINE NUMBERS. A bead's quoted line numbers rot (fleet-sdn9's :140/:765 now
+#     resolve to :180/:863), so a check that greps a bead's numbers manufactures false negatives.
+#     Claims are matched on SYMBOLS via fixed strings.
+#
+# CONTROLS FIRST, ALWAYS. Before any verdict the tool re-runs two content controls against the
+# same canon it is about to judge: a symbol that MUST be present, and one that MUST be absent. A
+# negative from an instrument that has not just demonstrated it can say YES is not evidence, and
+# the tool refuses (exit 2, CONTROL-FAILURE) rather than print one. Those controls are a fixture's
+# business in tests, so they are overridable; the fleet's defaults are below.
+#
+# A MEASUREMENT THAT DID NOT RUN IS NOT A MEASUREMENT OF ZERO (fleet-boksl). `git grep` exits 1 for
+# "no matches" - a real zero - and >= 2 when the command never ran at all (128 = the path is not in
+# that tree). Flattening those two into "0" was a false RESOLVED on any `defect-absent` claim about
+# a file main never had, which is the expensive direction: it would have told someone to close live
+# work. Neither floor is fabricated here - on a failed measurement the tool prints an ERROR and
+# REFUSES a verdict, because a false "still open" is cheaper than a false "resolved" but both would
+# be invented. The same distinction is applied to path existence, measured with `git ls-tree` rather
+# than `git cat-file -e`: on git 2.43 an ABSENT path makes cat-file exit 128 - a fatal error it shares
+# with a real failure, so it cannot separate "gone" from "unmeasurable" - while ls-tree succeeds either
+# way and answers with one line or none. And a content claim about a path that is not on the canon at
+# all is REFUSED rather than resolved: "the defect text is absent" would be technically true of a file
+# that does not exist, and that is exactly how the expensive direction gets manufactured.
+#
+# Usage:
+#   fleet-canon-check --controls
+#   fleet-canon-check --present <path> <symbol>      # is the FIX's symbol on origin/main?
+#   fleet-canon-check --absent  <path> <symbol>      # is the DEFECT's text gone from origin/main?
+#   fleet-canon-check --exists  <path>               # is the fix's whole new FILE on origin/main?
+#   fleet-canon-check --table [file]                 # every declared claim, with a summary count
+#   Options: --repo <dir>  --canon <ref>  --ancestor <sha>
+#            --control-present <path> <symbol>  --control-absent <path> <symbol>
+#
+# Exit: 0 = a verdict was printed; 2 = CONTROL-FAILURE, or a claim that could not be measured (in
+#       both cases NO verdict is printed); 3 = usage, or the canon ref is missing.
+set -uo pipefail
+
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$SELF_DIR/.." && pwd)
+CANON=origin/main
+TABLE=""
+ancestor=""
+mode=""
+arg1=""; arg2=""
+ctl_present_path="bin/fleet-check";   ctl_present_sym="fleet-check"
+ctl_absent_path="bin/fleet-heavy";    ctl_absent_sym="slot_fd_holders"
+
+usage() { sed -n '/^# Usage:/,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+die() { printf 'fleet-canon-check: %s\n' "$1" >&2; exit 3; }
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --repo) REPO=$2; shift 2 ;;
+    --canon) CANON=$2; shift 2 ;;
+    --ancestor) ancestor=$2; shift 2 ;;
+    --control-present) ctl_present_path=$2; ctl_present_sym=$3; shift 3 ;;
+    --control-absent)  ctl_absent_path=$2;  ctl_absent_sym=$3;  shift 3 ;;
+    --controls) mode=controls; shift ;;
+    --present|--absent) mode=${1#--}; arg1=$2; arg2=$3; shift 3 ;;
+    --exists) mode=exists; arg1=$2; shift 2 ;;
+    --table) mode=table; TABLE=${2:-$REPO/remote/canon-claims.tsv}; case ${2:-} in ''|--*) ;; *) shift ;; esac; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument '$1' (try --help)" ;;
+  esac
+done
+[ -n "$mode" ] || { usage; exit 3; }
+[ -d "$REPO/.git" ] || [ -f "$REPO/.git" ] || die "not a git checkout: $REPO"
+git -C "$REPO" rev-parse --verify --quiet "$CANON" >/dev/null || die "canon ref '$CANON' does not exist in $REPO"
+
+# occurrences <path> <symbol>: echoes the match count, or returns 2 when the measuring command did
+# not run - which is NOT the same answer as zero matches, and must never be flattened into one.
+# git grep -c prints one <ref>:<path>:<count> line PER MATCHING FILE and NOTHING for a file with
+# zero matches, so an empty result means zero. Its exit code carries the distinction that matters:
+# 0 = matched, 1 = ran and matched nothing (printed as a real 0), >= 2 = did not run (128 = the path
+# is not in that tree). A glob path is summed.
+occurrences() {
+  local path=$1 sym=$2 out rc=0
+  out=$(git -C "$REPO" grep -c -F -e "$sym" "$CANON" -- "$path" 2>/dev/null) || rc=$?
+  case $rc in
+    0) printf '%s\n' "$out" | awk -F: '{s+=$NF} END {printf "%d\n", s+0}' ;;
+    1) printf '0\n' ;;
+    *) printf 'ERROR: git grep failed (rc %s) while measuring "%s" in %s on %s - the command did not run, so there is no count.\n' "$rc" "$sym" "$path" "$CANON" >&2
+       return 2 ;;
+  esac
+}
+
+# path_in_canon <path>: 0 = present, 1 = genuinely absent, 2 = could not be measured. ls-tree is the
+# predicate because it answers a VALID rev with zero or one line and exit 0 either way, whereas
+# cat-file -e exits 128 for an absent path - the same code a real failure produces.
+path_in_canon() {
+  local out rc=0
+  out=$(git -C "$REPO" ls-tree "$CANON" -- "$1" 2>/dev/null) || rc=$?
+  if [ "$rc" != 0 ]; then
+    printf 'ERROR: git ls-tree failed (rc %s) while testing whether %s is on %s - the command did not run.\n' "$rc" "$1" "$CANON" >&2
+    return 2
+  fi
+  [ -n "$out" ] && return 0
+  return 1
+}
+
+controls() {
+  local p a rc=0
+  p=$(occurrences "$ctl_present_path" "$ctl_present_sym") || {
+    printf 'CONTROL-FAILURE: the positive control could not be measured (the ERROR above says why). Refusing a verdict.\n' >&2
+    return 2
+  }
+  a=$(occurrences "$ctl_absent_path" "$ctl_absent_sym") || {
+    printf 'CONTROL-FAILURE: the negative control could not be measured (the ERROR above says why). Refusing a verdict.\n' >&2
+    return 2
+  }
+  printf 'fleet-canon-check: instrument controls, canon %s (%s) in %s\n' \
+    "$CANON" "$(git -C "$REPO" rev-parse --short "$CANON")" "$REPO"
+  printf '  content+  "%s" in %s : %s occurrence(s)   [MUST be >= 1]\n' "$ctl_present_sym" "$ctl_present_path" "$p"
+  printf '  content-  "%s" in %s : %s occurrence(s)   [MUST be 0]\n' "$ctl_absent_sym" "$ctl_absent_path" "$a"
+  [ "$p" -ge 1 ] || rc=2
+  [ "$a" -eq 0 ] || rc=2
+  if [ -n "$ancestor" ]; then
+    if git -C "$REPO" merge-base --is-ancestor "$ancestor" "$CANON" 2>/dev/null; then
+      printf '  ancestor  %s IS an ancestor of %s   [opt-in probe; never the test]\n' "$ancestor" "$CANON"
+    else
+      printf '  ancestor  %s is NOT an ancestor of %s   [opt-in probe; never the test]\n' "$ancestor" "$CANON"
+    fi
+  fi
+  if [ "$rc" = 2 ]; then
+    printf 'CONTROL-FAILURE: the instrument has not shown it can say YES and NO here. Refusing a verdict.\n' >&2
+    return 2
+  fi
+  printf '  CONTROL-OK: this instrument can say yes and no on this canon.\n'
+}
+
+# verdict <shape> <path> <symbol>: sets V and E, or returns 2 having set MEASURE_ERROR when the
+# measurement itself failed - in which case NO verdict is set, deliberately.
+verdict() {
+  local shape=$1 path=$2 sym=$3 n prc=0
+  case $shape in
+    fix-present|defect-absent)
+      path_in_canon "$path"; prc=$?
+      if [ "$prc" = 1 ]; then
+        printf 'ERROR: %s is not on %s at all, so searching it cannot be a measurement of "%s".\n' "$path" "$CANON" "$sym" >&2
+        printf '  A content claim about a file this canon does not have is REFUSED, not resolved: absent text in an absent file is not evidence the defect is gone.\n' >&2
+        return 2
+      fi
+      [ "$prc" = 0 ] || return 2
+      n=$(occurrences "$path" "$sym") || return 2
+      if [ "$shape" = fix-present ]; then
+        if [ "$n" -ge 1 ]; then V=RESOLVED-ON-MAIN; else V=STILL-PRESENT-ON-MAIN; fi
+        E="\"$sym\" in $path: $n occurrence(s) on $CANON"
+      else
+        if [ "$n" -eq 0 ]; then V=RESOLVED-ON-MAIN; else V=STILL-PRESENT-ON-MAIN; fi
+        E="defect text \"$sym\" in $path: $n occurrence(s) on $CANON (0 = gone)"
+      fi ;;
+    path-present)
+      path_in_canon "$path"; prc=$?
+      case $prc in
+        0) V=RESOLVED-ON-MAIN;  E="path $path exists on $CANON: yes" ;;
+        1) V=STILL-PRESENT-ON-MAIN; E="path $path exists on $CANON: no" ;;
+        *) return 2 ;;
+      esac ;;
+    *) die "unknown claim shape '$shape' (want fix-present | defect-absent | path-present)" ;;
+  esac
+}
+
+# refuse: the one thing that must never happen is a verdict on a measurement that did not run. The
+# reason is already on stderr from the measurement site, which is why occurrences() speaks there: it
+# runs inside a command substitution, so a variable it set would not survive to here (fleet-boksl's
+# own fix caught that the hard way - a subshell cannot report state, only output).
+refuse() {
+  printf 'fleet-canon-check: NO VERDICT on this claim - refusing to invent one rather than\n' >&2
+  printf '  report a failure as "not resolved". Fix the measurement (the ERROR above names it).\n' >&2
+  exit 2
+}
+
+controls || exit 2
+
+case $mode in
+  controls) exit 0 ;;
+  present) verdict fix-present "$arg1" "$arg2" || refuse; printf '%s\n  %s\n' "$V" "$E" ;;
+  absent)  verdict defect-absent "$arg1" "$arg2" || refuse; printf '%s\n  %s\n' "$V" "$E" ;;
+  exists)  verdict path-present "$arg1" "-" || refuse; printf '%s\n  %s\n' "$V" "$E" ;;
+  table)
+    [ -r "$TABLE" ] || die "cannot read claims table: $TABLE"
+    resolved=0; present=0; unmeasurable=0
+    printf '%-16s %-24s %s\n' BEAD VERDICT ACTION-WHEN-RESOLVED
+    while IFS=$'\t' read -r bead shape path sym action note; do
+      case ${bead:-} in ''|'#'*) continue ;; esac
+      [ -n "${action:-}" ] || die "$TABLE: row for ${bead:-?} has no action column"
+      if verdict "$shape" "$path" "$sym"; then
+        printf '%-16s %-24s %s\n' "$bead" "$V" "$action"
+        printf '%-16s %s\n' "" "$E"
+        case $V in RESOLVED-ON-MAIN) resolved=$((resolved+1)) ;; *) present=$((present+1)) ;; esac
+      else
+        unmeasurable=$((unmeasurable+1))
+        printf '%-16s %-24s %s\n' "$bead" NO-VERDICT "REFUSED - this claim could not be measured"
+        printf '%-16s %s\n' "" "the measuring command did not run; the ERROR line above names it"
+      fi
+    done < "$TABLE"
+    printf '\n%d resolved on %s, %d still outstanding, %d unmeasurable. Verdicts are advisory: this tool never writes.\n' \
+      "$resolved" "$CANON" "$present" "$unmeasurable"
+    [ "$unmeasurable" -eq 0 ] || exit 2
+    ;;
+esac

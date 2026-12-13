@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# fleet-park <branch> "<reason>" [bead]   record a deliberate decision NOT to land a branch (yet)
+# fleet-park --unpark <branch>            make it a landing candidate again
+# Parked branches leave the merge queue (and the watchdog's nudges/escalations) and show as "parked"
+# with the reason on the dashboard. Labelling the owning bead merge-blocked or parked has the same effect.
+set -euo pipefail
+orig_port="${FLEET_INBOX_PORT:-}"
+FLEET_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[ -f "$FLEET_DIR/fleet.conf" ] && source "$FLEET_DIR/fleet.conf"
+[ -f "$HOME/.fleet/local.conf" ] && source "$HOME/.fleet/local.conf"
+port="${orig_port:-${FLEET_INBOX_PORT:-7777}}"
+
+if [ "${1:-}" = --unpark ]; then
+  branch="${2:-}"
+  if [ -z "$branch" ]; then
+    echo "fleet-park: error: branch required for --unpark" >&2
+    exit 1
+  fi
+  body=$(jq -nc --arg b "$branch" --arg l "${FLEET_LANE:-cli}" '{branch:$b,unpark:true,lane:$l}')
+else
+  branch="${1:-}"
+  reason="${2:-}"
+  bead="${3:-}"
+  if [ -z "$branch" ] || [ -z "$reason" ]; then
+    echo "fleet-park: usage: fleet-park <branch> \"<reason>\" [bead]" >&2
+    echo "       or: fleet-park --unpark <branch>" >&2
+    exit 1
+  fi
+  body=$(jq -nc --arg b "$branch" --arg r "$reason" --arg bd "$bead" --arg l "${FLEET_LANE:-cli}" '{branch:$b,reason:$r,bead:$bd,lane:$l}')
+fi
+
+res=$(curl -s -w "\n%{http_code}" -m 20 -X POST -H 'content-type: application/json' --data-binary "$body" "http://localhost:${port}/park" 2>&1 || true)
+code=$(echo "$res" | tail -n 1)
+body_out=$(echo "$res" | sed '$d')
+
+if [ "$code" != "200" ]; then
+  err=$(echo "$body_out" | jq -r '.error // empty' 2>/dev/null || echo "$body_out")
+  [ -z "$err" ] && err="connection failed or HTTP $code"
+  echo "fleet-park: failed to park branch '$branch' (HTTP $code): $err" >&2
+  exit 1
+fi
+
+echo "$body_out"

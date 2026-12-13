@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# fleet-ask-record - record the model a lane was ASKED for, append-only (fleet-kf7u)
+#
+# WHY THIS EXISTS. <lane>.model is NOT a record of the ask. remote/run-lane.sh echoes the resolved model into it
+# on EVERY start, and lane-host rewrites the same file when it fails a lane over to another provider, so it is a
+# MUTABLE CURRENT-MODEL POINTER: every overwrite destroys the previous value. That makes the question this fleet
+# needs answered - "was the model that ran the model that was asked for?" - unanswerable from the files that
+# exist. A lane whose provider is cooling down gets re-picked from the rotation, and nothing records that the
+# lane originally asked for something else.
+#
+# WHAT THIS WRITES. One line per START, appended, never rewritten:
+#   {"at":"<utc>","asked":"<provider/model>","source":"spawn|sticky|rotation","pid":<pid>}
+# "source" matters: an EXPLICIT spawn ask, a sticky pointer carried over from the last start, and a rotation
+# re-pick are three different things, and an audit that cannot tell them apart cannot say who asked for what.
+# The file is append-only ON PURPOSE, so the ask survives the pointer being overwritten and an auditor can
+# compare each ask with what the lane's turns actually ran (<lane>.turns.jsonl, written by the watchdog).
+#
+# FAILURE POLICY: it exits non-zero and prints a LOUD warning, and the caller starts the lane anyway. A record
+# failure must never take a lane down - but it must never be silent either, because silence is exactly the
+# defect this exists to fix.
+#
+# USAGE: fleet-ask-record <lane> <asked-model> <source>
+set -uo pipefail
+
+lane=${1:-}; asked=${2:-}; source=${3:-}
+[ -n "$lane" ] || { echo "fleet-ask-record: lane name required" >&2; exit 2; }
+[ -n "$asked" ] || { echo "fleet-ask-record: asked model required (an empty ask cannot be recorded or audited)" >&2; exit 2; }
+# The source is a CLOSED vocabulary, and an unvalidated one is how a record becomes a lie: a typo would be stored
+# verbatim and read back as a fact (fleet-kf7u review P2). The four are different facts about one start:
+#   spawn    - an explicit model named at the lane's FIRST boot
+#   explicit - an explicit model re-read from <lane>.conf on a RESTART
+#   sticky   - the pointer carried over from the previous start
+#   rotation - re-picked this start by remote/pick-model.sh
+case ${source:-} in
+  spawn|explicit|sticky|rotation) ;;
+  '') echo "fleet-ask-record: source required (one of: spawn explicit sticky rotation)" >&2; exit 2 ;;
+  *)  echo "fleet-ask-record: bad source '$source' (one of: spawn explicit sticky rotation)" >&2; exit 2 ;;
+esac
+case $lane in
+  *[!a-z0-9-]*|'') echo "fleet-ask-record: bad lane name '$lane' (lowercase letters, digits and dashes only)" >&2; exit 2 ;;
+esac
+LD=${FLEET_LANES_DIR:-$HOME/.fleet/lanes}
+f="$LD/$lane.asks.jsonl"
+[ -d "$LD" ] || { echo "fleet-ask-record: WARNING: no lane directory $LD; the ask for lane $lane is NOT recorded" >&2; exit 1; }
+before=$( (wc -c < "$f") 2>/dev/null || echo 0 )
+jq -nc --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg a "$asked" --arg s "$source" --argjson pid "$$" \
+  '{at:$at, asked:$a, source:$s, pid:$pid}' >> "$f" 2>/dev/null \
+  || { echo "fleet-ask-record: WARNING: could not append the ask for lane $lane to $f; asked-vs-actual for this start cannot be audited" >&2; exit 1; }
+# Prove it landed rather than trusting the redirect's exit status alone, and prove it RATHER THAN READING THE LAST
+# LINE: two starts can append concurrently, and a last-line check both misses our own record and can be satisfied
+# by ANOTHER process's line carrying the same model (fleet-kf7u review P1). So: the file must have GROWN, and the
+# line we appended must be OURS - matched by pid as well as by model and source.
+after=$( (wc -c < "$f") 2>/dev/null || echo 0 )
+[ "$after" -gt "$before" ] \
+  || { echo "fleet-ask-record: WARNING: the append for lane $lane did not grow $f; nothing was written, so this start is not recorded" >&2; exit 1; }
+tail -c +$((before + 1)) "$f" 2>/dev/null \
+  | jq -e --arg a "$asked" --arg s "$source" --argjson pid "$$" 'select(.pid == $pid and .asked == $a and .source == $s)' >/dev/null 2>&1 \
+  || { echo "fleet-ask-record: WARNING: the ask for lane $lane did not verify in $f (truncated, unreadable, or the line we appended is not ours); it is not a usable record" >&2; exit 1; }
+exit 0

@@ -1,0 +1,27 @@
+[Unit]
+Description=fleet pi lane %i (headless, pi --mode rpc)
+After=network-online.target fleet-inbox.service
+Wants=network-online.target
+# A lane that crash-loops is stopped after 10 failures in 10 minutes (the watchdog then alerts).
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+# Lanes run gates, tests and browsers in this cgroup. Leave headroom for the inbox,
+# dashboard and sshd so a runaway job is OOM-killed here, not a VM-wide livelock.
+MemoryHigh=70%
+MemoryMax=80%
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/.local/bin:@HOME@/fleet/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=@HOME@/journal
+ExecStart=/bin/bash @HOME@/fleet/remote/run-lane.sh %i
+Restart=always
+RestartSec=5
+# Only lane-host is signalled; it stops its pi child itself. Detached fleet-gate jobs survive a
+# restart (the reaper handles true orphans).
+KillMode=process
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

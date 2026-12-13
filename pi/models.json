@@ -1,0 +1,88 @@
+{
+  "providers": {
+    "deepseek": {
+      "baseUrl": "https://deepseek.int.exe.xyz/v1",
+      "apiKey": "exe-integration"
+    },
+    "zai": {
+      "baseUrl": "https://zai.int.exe.xyz",
+      "api": "anthropic-messages",
+      "apiKey": "exe-integration",
+      "models": [
+        {
+          "id": "glm-5.3-flash",
+          "api": "anthropic-messages",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1000000,
+          "maxTokens": 131072
+        },
+        {
+          "id": "glm-5.4",
+          "api": "anthropic-messages",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1000000,
+          "maxTokens": 131072
+        }
+      ]
+    },
+    "kimi": {
+      "baseUrl": "https://kimi.int.exe.xyz",
+      "api": "anthropic-messages",
+      "apiKey": "exe-integration",
+      "models": [
+        {
+          "id": "k3.1-pro",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 32768
+        },
+        {
+          "id": "k3.1-pro-highspeed",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 32768
+        },
+        {
+          "id": "kimi-for-coding",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 1048576,
+          "maxTokens": 32768
+        },
+        {
+          "id": "kimi-for-coding-highspeed",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 262144,
+          "maxTokens": 32768
+        }
+      ]
+    },
+    "qwen-token-plan-individual": {
+      "baseUrl": "https://qwen.int.exe.xyz/v1",
+      "apiKey": "exe-integration"
+    }
+  }
+}

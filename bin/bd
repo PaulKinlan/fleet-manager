@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# bd shim: serialise every bd call on this VM (fleet-tm5/e10). The embedded Dolt DB allows one
+# process at a time; concurrent lanes + the inbox otherwise fail AMBIGUOUSLY ("database is locked").
+# Nested calls (bd -> git hook -> bd) skip the lock via FLEET_BD_LOCKED.
+real="$HOME/.local/bin/bd"
+
+# FLEET_BEADS=off (Paul, 2026-12-12): this VM tracks work in GitHub only. Refuse loudly instead of letting a lane
+# keep a shadow tracker nobody else sees. The setting is read from local.conf too, so a lane started before it
+# was set is still stopped. FLEET_BEADS_FORCE=1 is for an operator migrating old beads out.
+__beads=${FLEET_BEADS:-$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?FLEET_BEADS=["\x27]?([a-z]+).*/\2/p' "$HOME/.fleet/local.conf" 2>/dev/null | tail -1)}
+if [ "$__beads" = off ] && [ "${FLEET_BEADS_FORCE:-}" != 1 ]; then
+  echo "bd: beads are OFF on this VM (FLEET_BEADS=off). Use the repo's GitHub issues and PRs instead: see the 'THIS VM HAS NO BEADS' section of your prompt (~/fleet/roles/overlays/no-beads.md)." >&2
+  exit 3
+fi
+
+# ------------------------------------------------ fleet-w9ot ------------------------------------------------
+# 'bd comment <id> -' IS NEVER A LEGITIMATE CALL, AND IT FAILS SILENTLY. bd takes its body as an
+# ARGUMENT; a bare '-' is not a stdin marker to bd, so the real bd stores the literal string '-' as
+# the whole comment, exits 0 and prints "Comment added" - on 2026-10-11 this shape silently
+# discarded thirty substantive comments on six beads (the heredoc form LOOKS like it feeds stdin,
+# which is exactly what a heredoc is for; fleet-send's '-'-means-stdin convention made the mistake
+# natural). The fix sits at the argv the shim already sees: under `comment`, a bare '-' is rewritten
+# to bd's own documented --stdin when stdin is a pipe or file, and refused loudly when it is a
+# terminal - a dash with no stdin has no possible correct meaning. No other subcommand changes.
+if [ "${1:-}" = "comment" ]; then
+  __i=2
+  while [ "$__i" -le $# ]; do
+    eval "__a=\${$__i}"
+    if [ "$__a" = "-" ]; then
+      if [ ! -t 0 ]; then
+        set -- "${@:1:$((__i-1))}" --stdin "${@:$((__i+1))}"
+      else
+        {
+          echo "bd: REFUSED (fleet-w9ot): 'bd comment <id> -' with no stdin - the dash would be stored as the whole comment body and the command would still print 'Comment added'."
+          echo "bd: pipe the text with --stdin (printf '...' | bd comment <id> --stdin), pass the text as an argument, or use --file."
+        } >&2
+        exit 2
+      fi
+      break
+    fi
+    __i=$((__i+1))
+  done
+fi
+
+# ------------------------------------------------ fleet-3h7ip ------------------------------------------------
+# AN EMPTY BODY IS THE SAME DEFECT AS fleet-w9ot WITH NOTHING IN PLACE OF THE DASH: the caller produces it,
+# the real bd stores an empty bullet, exits 0 and prints "Comment added", so a verdict or closure comment
+# LOOKS written and says nothing - and a reader has no way to tell. Reported by agents-factory 2026-10-14 on
+# a blocked bead; the write path is the last point where the caller's mistake is still visible, which is why
+# the refusal sits here rather than in a reader. A heredoc that expands to nothing and any --stdin producer
+# that writes no bytes both land in this branch. The body is read ONCE into a temp file and the argv is
+# rewritten to --file (bd's own documented form, and the form the fleet convention already prefers), so the
+# real bd receives the SAME BYTES the caller sent and receives nothing else. No placeholder is invented and
+# nothing is guessed about what the author meant: an empty body is refused, not repaired.
+if [ "${1:-}" = "comment" ]; then
+  __s=0
+  for __a in "$@"; do [ "$__a" = "--stdin" ] && __s=1; done
+  if [ "$__s" = 1 ]; then
+    __body=$(mktemp "${TMPDIR:-/tmp}/bd-comment-body.XXXXXX") || { echo "bd: REFUSED (fleet-3h7ip): could not create a temp file for the comment body." >&2; exit 2; }
+    trap 'rm -f "$__body"' EXIT
+    cat > "$__body" || { echo "bd: REFUSED (fleet-3h7ip): could not read the comment body from stdin." >&2; exit 2; }
+    if [ -z "$(tr -d '[:space:]' < "$__body" 2>/dev/null)" ]; then
+      {
+        echo "bd: REFUSED (fleet-3h7ip): 'bd comment ... --stdin' received an EMPTY or whitespace-only body."
+        echo "bd: bd would store an empty comment, exit 0 and print 'Comment added' - a write that reports success while producing nothing."
+        echo "bd: nothing was written. If the text was in a variable or a heredoc, check that it actually expanded (printf '%s' \"\$body\" | bd comment <id> --stdin)."
+      } >&2
+      exit 2
+    fi
+    # THE ARGV IS LEFT EXACTLY AS THE CALLER WROTE IT. The first version of this guard rewrote --stdin to
+    # --file and the suite's own rows 1a/1c/1d/2a/2c caught it: the documented --stdin path is a contract, and
+    # a body that arrives on stdin must keep arriving on stdin, byte for byte. So instead of changing what bd
+    # is asked to do, this script's OWN stdin is re-pointed at the copy - every later command, including the
+    # exec of the real bd through both the FLEET_BD_LOCKED bypass and the flock path, inherits it unchanged.
+    exec < "$__body"
+  fi
+fi
+
+check_push_failure() {
+  local rc=$1
+  if [ "$rc" -ne 0 ] && [ "$#" -ge 3 ] && [ "$2" = "dolt" ] && [ "$3" = "push" ]; then
+    local rem
+    rem="$("$real" dolt remote list 2>/dev/null | awk '$1 == "origin" {print $2}' || true)"
+    if [[ "$rem" =~ github\.com ]] && [[ ! "$rem" =~ github\.int\.exe\.xyz ]]; then
+      local fixed="${rem/github.com/github.int.exe.xyz}"
+      echo "bd: dolt push failed against remote '$rem'. On fleet VMs, Dolt sync remote must use the int mirror (git+https://github.int.exe.xyz/...). Run: bd dolt remote remove origin && bd dolt remote add --allow-git-origin origin \"$fixed\"" >&2
+    fi
+  fi
+  return "$rc"
+}
+
+# ------------------------------------------------ fleet-4vve ------------------------------------------------
+# A READ-ONLY ROLE MAY ONLY READ AND ANNOTATE. IT MAY NOT DESTROY A BEAD AT ALL.
+#
+# The incident: web-ai-showcase's read-only post-landing reviewer closed Paul's bead 5o5, IN_REVIEW since
+# 2026-10-04 and assigned to sotw-astra on another VM, while reviewing a branch it did not own. Its coord
+# caught it. A rule cannot bind a capability underneath it, so the fix is here, where every bd call passes.
+#
+# THE ROLE FILE CANNOT BE THE FIX: roles/reviewer.md INSTRUCTS bead mutation - lines 55-65 tell a reviewer to
+# `bd create` findings and `bd dep add` them, lines 84-85 to add/remove cleared:*/reviewed labels. So the
+# reviewer cannot simply lose bd. What it must lose is the ability to DESTROY.
+#
+# WHY AN ALLOW-LIST AND NOT A DENY-LIST OF DESTRUCTIVE COMMANDS. The first version denied `close`, `delete`
+# and `update --status closed`, and round 1 of cross-family review defeated it FIVE ways, each measured:
+#   bd done <foreign>                      - `done` is an ALIAS of close
+#   bd update <ours> <foreign> --status closed - the id loop took only the first argument
+#   bd --no-color close <foreign>          - a leading global flag moved the subcommand out of argv[1]
+#   bd delete --from-file=<path> --force   - the ids are in a file, not in argv
+#   printf 'close <foreign>\n' | bd batch  - closures piped on stdin
+# A deny-list is defeated by any alias or spelling it does not know, and it cannot know the ones that do not
+# exist yet. An allow-list inverts the default: a reviewer gets the vocabulary the role actually needs, and
+# EVERYTHING ELSE - including a subcommand nobody has written yet - is refused. That is fail-closed by
+# construction, and it also removes the ownership read that made the old version fail open: the refusal no
+# longer depends on being able to read the bead, so a locked or unreadable DB cannot let a close through.
+#
+# HONEST LIMIT, and it belongs in the record: every lane on a VM runs as the SAME unix user, so this is a
+# speed bump on the ordinary call path, NOT a boundary. An actor who goes looking can exec
+# $HOME/.local/bin/bd directly or reset PATH. The real fix is per-lane identities with no write access to the
+# beads DB; this closes the path the incident actually took.
+readonly_role() {
+  case "${FLEET_ROLE:-}" in
+    reviewer) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The vocabulary a reviewer legitimately needs, from roles/reviewer.md: read the bead and its comments,
+# file and link findings, record the verdict, publish it. `update` is permitted separately, and only when it
+# is not moving the bead into a terminal state.
+readonly_subcommand_allowed() {
+  case "$1" in
+    # reading
+    show|comments|list|search|ready|query|children|blocked|provenance|prime|status|url|help|version) return 0 ;;
+    # annotating: findings, comments, links, labels
+    create|comment|note|dep|link|label|q) return 0 ;;
+    # publishing / coordination, not bead destruction. `dolt` is handled separately above, and the
+    # coordinator-only machinery (gate, sync, heartbeat) is deliberately NOT here: a reviewer has no
+    # legitimate use for it, and anything absent from this list is refused rather than allowed by default.
+    remember) return 0 ;;
+  esac
+  return 1
+}
+
+readonly_refuse() {
+  local sub="$1" target="$2" owner="$3" why="$4"
+  {
+    printf 'bd: REFUSED (fleet-4vve): a %s lane may not run `bd %s`%s.\n' "${FLEET_ROLE:-?}" "$sub" \
+      "$([ -n "$target" ] && printf ' on bead %s' "$target")"
+    printf 'bd: %s\n' "$why"
+    if [ -n "$owner" ]; then
+      printf 'bd: That bead belongs to another owner (%s), so its state is theirs to change.\n' "$owner"
+      printf 'bd: The owner can undo a close with:  bd reopen %s\n' "$target"
+    fi
+    printf 'bd: A reviewer reads and annotates; file the finding instead of closing the bead,\n'
+    printf 'bd: and let the owner or the merger change its state.\n'
+  } >&2
+  exit 2
+}
+
+guard_readonly_destruction() {
+  readonly_role || return 0
+
+  # WHERE THE SUBCOMMAND IS - AND WHY A LEADING GLOBAL FLAG IS REFUSED RATHER THAN PARSED AROUND.
+  # Round 3 defeated a skip-list of value-taking flags with `bd --actor show close foreign`: `--actor` consumed
+  # `show`, the guard saw an ALLOWED subcommand and returned 0, and cobra then executed `close`. A list of
+  # value-taking flags is the deny-list mistake one level down - it can only ever name the flags that already
+  # exist, and beads has several (`--actor`, `--database`, `--db`, `--dolt-auto-commit`, `--mem-profile`). A
+  # reviewer needs no global flag at all (roles/reviewer.md uses none), so anything leading is refused and the
+  # question of which flags consume a value never has to be answered. A bare `--help`/`--version` still works:
+  # flags with no subcommand only print usage, which destroys nothing.
+  local sub="" a first="${1:-}"
+  case "$first" in
+    -*)
+      for a in "$@"; do
+        case "$a" in -*) continue ;; esac
+        [ -n "$a" ] || continue
+        readonly_refuse "$first ... $a" "" "" "A leading global flag is not part of a reviewer's vocabulary: it can change which subcommand bd actually runs, which is how a refused command gets executed."
+      done
+      return 0 ;;   # flags only, no subcommand: bd prints usage
+    "")
+      # AN EMPTY FIRST ARGUMENT IS A THIRD WAY TO MOVE THE SUBCOMMAND, and round 4 found it by execution:
+      # `bd "" close foreign` made the old loop assign an empty sub, `[ -n "$sub" ]` fail, and the guard return
+      # 0 - after which cobra SKIPPED the empty word and ran `close`. Measured against the real CLI: `bd "" sync`
+      # ran the coordinator machinery, `bd "" compact` ran, and a fixture recorder logged the foreign close.
+      # Cobra is lenient about the empty word, so a guard that reads it as "no subcommand" inherits that leniency.
+      for a in "$@"; do
+        case "$a" in -*) continue ;; esac
+        [ -n "$a" ] || continue
+        readonly_refuse "(empty first argument) $a" "" "" "An empty leading argument can hide the subcommand from a guard that cobra then executes anyway."
+      done
+      return 0 ;;   # nothing but empty words: no subcommand to run
+    *)
+      # THE SUBCOMMAND IS argv[1], unadorned. Nothing else is accepted as a definition of it.
+      sub="$first" ;;
+  esac
+  [ -n "$sub" ] || return 0
+
+  # `update` IS ANNOTATION, SO IT GETS AN ALLOW-LIST OF ITS FLAGS - the same inversion as the subcommand list,
+  # applied one level down. Enumerating forbidden spellings failed twice here: `--status open` REOPENED a closed
+  # bead (round 3), and `-qsclosed` - a combined short flag whose `s` never starts the token - CLOSED one
+  # (round 5, measured; `-qsopen` reopened another). roles/reviewer.md annotates with add/remove-label, assignee
+  # and comment, so those are allowed and EVERY other flag is refused, which needs no knowledge of any flag
+  # spelling, combined or otherwise, now or later.
+  if [ "$sub" = update ]; then
+    for a in "$@"; do
+      case "$a" in
+        --add-label|--add-label=*|--remove-label|--remove-label=*|--assignee|--assignee=*|-a|-a=*|--comment|--comment=*|--note|--note=*|--silent|--json|--quiet|-q) continue ;;
+        -*) readonly_refuse "update $a" "" "" "A reviewer may only annotate: add or remove a label, set the assignee, or comment. Changing an issue's STATUS is a state change, and it is also the second way to close a bead." ;;
+      esac
+    done
+    return 0
+  fi
+
+  # `dolt` is not one thing: publishing is what a reviewer needs to deliver a verdict, while re-pointing the
+  # sync remote disables bead sync for EVERY lane on the VM. roles/lessons.md:344 is explicit - "SCOPE: `bd
+  # dolt remote remove origin` is for the throwaway dir ONLY. In a live repo it strips `sync.remote`: harmful" -
+  # and records that doing it on chrome-platform-showcase broke `bd dolt push` fleet-wide. Allowing the whole
+  # `dolt` namespace (round 2 of review) would have handed a reviewer the exact command a lesson warns about,
+  # in the one directory where it is destructive. Push/pull/status and a read-only look at the remotes only.
+  if [ "$sub" = dolt ]; then
+    # THE OPERATION IS THE TOKEN IMMEDIATELY AFTER `dolt` - position, not search, for the same reason the
+    # subcommand is argv[1]. Round 5 executed the search version: `bd dolt --actor push remote remove origin`
+    # walked `--actor` past the scanner, `push` (the VALUE of the flag) was read as the operation, the guard
+    # allowed it, and cobra then read the flag and ran `remote remove origin`; `bd dolt --actor push
+    # clean-databases --help` ran as well. A flag between `dolt` and its operation is no longer a shape the guard
+    # accepts at all, so the question of which flags take a value never arises here either.
+    local d1="${2:-}" d2="${3:-}"
+    case "$d1" in
+      push|pull|status|fetch|log|show|version) return 0 ;;
+      remote) case "$d2" in list|show) return 0 ;; esac ;;
+    esac
+    readonly_refuse "dolt ${d1:-<none>}" "" "" "Only publishing operations are allowed. Re-pointing the sync remote strips sync.remote and breaks bead sync for every lane on this VM (roles/lessons.md:344)."
+  fi
+
+  readonly_subcommand_allowed "$sub" && return 0
+
+  # Refused. Ownership is read ONLY to make the message useful - never to decide the refusal, so an
+  # unreadable or locked DB cannot turn this into a fail-open (round 1's fail-closed requirement, now
+  # structural rather than dependent on a read succeeding).
+  local target="" after=0
+  for a in "$@"; do
+    if [ "$after" = 1 ]; then case "$a" in -*) continue ;; *) target="$a"; break ;; esac; fi
+    [ "$a" = "$sub" ] && after=1
+  done
+  local owner=""
+  if [ -n "$target" ]; then
+    owner="$("$real" show "$target" --json 2>/dev/null | jq -r '.[0] | ((.created_by // "") + " " + (.assignee // ""))' 2>/dev/null || true)"
+  fi
+  readonly_refuse "$sub" "$target" "$owner" "That is not part of a reviewer's vocabulary - it is deliberately not on the allowed list."
+}
+
+guard_readonly_destruction "$@"
+
+# A linked git worktree must not hold its own .beads database.
+# Upstream bd checks hasBeadsDatabase(dir) before considering the git-common-dir fallback.
+# If an embeddeddolt/ or dolt/ directory exists in a linked worktree's .beads/, bd treats the
+# worktree as authoritative, reporting an empty ledger. Any subsequent push risks publishing
+# the empty database over the shared remote.
+#
+# The canonical checkout (.git is a directory) legitimately holds the database and is exempt.
+guard_worktree_beads_decoy() {
+  local dir="."
+  if [ "${1:-}" = "-C" ] && [ -n "${2:-}" ]; then
+    dir="$2"
+  fi
+  local toplevel
+  toplevel="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 0
+  # Filesystem contract (the load-bearing safety premise for this predicate):
+  # In git, a linked worktree (created via 'git worktree add') has .git as a regular FILE
+  # pointing to 'gitdir: <common_dir>/worktrees/<name>'.
+  # In a canonical primary checkout, .git is a DIRECTORY holding the shared repository state.
+  # This filesystem distinction is what keeps the canonical checkout exempt while strictly
+  # guarding linked worktrees.
+  if [ -f "$toplevel/.git" ]; then
+    local decoy=""
+    if [ -d "$toplevel/.beads/embeddeddolt" ]; then
+      decoy="$toplevel/.beads/embeddeddolt"
+    elif [ -d "$toplevel/.beads/dolt" ]; then
+      decoy="$toplevel/.beads/dolt"
+    fi
+    if [ -n "$decoy" ]; then
+      {
+        echo "bd: REFUSED: a worktree should hold no database; a decoy here means bd will report an empty ledger and a push from it would overwrite the shared one - move $decoy aside and re-run."
+      } >&2
+      exit 2
+    fi
+  fi
+}
+
+guard_worktree_beads_decoy "$@"
+
+# ------------------------------------------------ fleet-us3bi / fleet-sh7u / audio-feed-ledger ------------------------------------------------
+# EMBEDDED DOLT MUST NEVER BE ACCESSED CONCURRENTLY BY MULTIPLE PROCESSES.
+# Separating bd-sync.lock from bd.lock allowed `bd dolt push/pull` to run concurrently with
+# `bd update/comment`, corrupting embedded Dolt table files ("Error 1105: table file not found")
+# and causing silent write drops.
+# All operations (mutations, syncs, and reads) must use bd.lock:
+# - Read operations use shared lock (`flock -s`)
+# - Mutations and dolt push/pull use exclusive lock (`flock`)
+lock_file="$HOME/.fleet/bd.lock"
+
+# Streaming and journal-inspection commands do not mutate Dolt issues and may follow indefinitely
+if [ "${1:-}" = "events" ]; then
+  exec "$real" "$@"
+fi
+
+if [ -n "${FLEET_BD_LOCKED:-}" ]; then
+  "$real" "$@"
+  rc=$?
+  check_push_failure "$rc" "$@"
+  exit "$rc"
+fi
+
+# ------------------------------------------------ fleet-sh7u ------------------------------------------------
+# SHARED LOCK FOR READS TO PREVENT POLLING STARVATION.
+# Read-only operations take a shared flock (-s), allowing concurrent readers without queueing behind
+# one another. Mutation operations take an exclusive lock (default flock).
+is_readonly_invocation() {
+  local sub="" a
+  for a in "$@"; do
+    case "$a" in -*) continue ;; esac
+    sub="$a"; break
+  done
+  case "$sub" in
+    show|comments|list|search|ready|query|children|blocked|provenance|prime|status|url|help|version|hooks|"") return 0 ;;
+    dolt)
+      local d1="${2:-}"
+      case "$d1" in status|show|log|version|remote) return 0 ;; esac
+      ;;
+  esac
+  return 1
+}
+
+lock_flag=""
+if is_readonly_invocation "$@"; then
+  lock_flag="-s"
+fi
+
+export FLEET_BD_LOCKED=1
+# Force Go net/http client to HTTP/1.1 to prevent HTTP/2 socket drops/broken pipes against internal proxy
+export GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0
+t0=$(date +%s)
+exec_timeout=90
+if [ "${1:-}" = "dolt" ]; then
+  exec_timeout=180
+fi
+flock ${lock_flag} -w 120 "$lock_file" timeout -k 10 "$exec_timeout" "$real" "$@"
+rc=$?
+el=$(( $(date +%s) - t0 ))
+
+# ------------------------------------------------ fleet-os3jg ------------------------------------------------
+# A READ THAT COULD NOT COMPLETE DUE TO LOCK CONTENTION MUST NOT MASQUERADE AS "NOT FOUND".
+# If a show call took >= 5s and failed, it was degraded by lock contention: retry once.
+if [ "${1:-}" = "show" ] && [ "$rc" -ne 0 ] && [ "$el" -ge 5 ]; then
+  echo "bd: note: read took ${el}s (lock contention); retrying once ..." >&2
+  t1=$(date +%s)
+  flock -w 300 "$lock_file" "$real" "$@"
+  r_rc=$?
+  r_el=$(( $(date +%s) - t1 ))
+  if [ "$r_rc" -eq 0 ]; then
+    echo "bd: note: succeeded on retry (${r_el}s; first attempt took ${el}s under lock contention)" >&2
+    exit 0
+  else
+    echo "bd: UNVERIFIED: read degraded by lock contention (${el}s first attempt, ${r_el}s retry); answer may be inaccurate due to lock contention" >&2
+    exit "$r_rc"
+  fi
+fi
+
+check_push_failure "$rc" "$@"
+exit "$rc"

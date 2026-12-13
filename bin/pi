@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# pi shim: a nested standalone `pi` must not inherit PI_PACKAGE_DIR from a pi-subagents async runner on the
+# SDK host (it points at the npm SDK package, which lacks the binary's themes/ layout -> ENOENT
+# themes/dark.json before the prompt even loads; fleet-wb76).
+unset PI_PACKAGE_DIR
+for p in "$HOME/.local/bin/pi" "$HOME/.local/pi/pi"; do [ -x "$p" ] && [ "$(readlink -f "$p")" != "$(readlink -f "$0")" ] && exec "$p" "$@"; done
+echo "pi: no pi binary found in ~/.local/bin or ~/.local/pi" >&2; exit 127

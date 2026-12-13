@@ -1,0 +1,10 @@
+[Unit]
+Description=fleet-tmp-clean (bounded /tmp and cache retention)
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/fleet/bin:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=300
+ExecStart=@HOME@/fleet/bin/fleet-tmp-clean

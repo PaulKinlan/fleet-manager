@@ -1,0 +1,2 @@
+{ "name": "fleet-sdk-host", "private": true, "type": "module",
+  "dependencies": { "@earendil-works/pi-coding-agent": "1.10.0" } }

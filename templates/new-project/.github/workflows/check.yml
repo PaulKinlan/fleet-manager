@@ -1,0 +1,36 @@
+# CI for {{PROJECT}}.
+#
+# The TRIGGER is the point. Measured on this fleet 2026-10-06: "13+ builds in two hours, 11 from non-default
+# pushes, nine __dolt_remote_info__ Dolt-refs (~69% of load)", and the recorded fix is config-side rather
+# than a bigger plan (roles/lessons.md, "Every ref push triggers a build"). So: the default branch and pull
+# requests, nothing else.
+#
+# The COMMAND is `tools/full-gate.sh` - the same gate the merger runs, driven from the same
+# `tools/gate.conf`, so CI cannot drift from the verdict the fleet cached (docs/speed.md R1/R3). Do not add a
+# second definition of "passes" here: if CI needs another step, add it to tools/full-gate.sh and say why in
+# the commit message.
+#
+# TODO(founder): this repo does not have a working CI yet - the fleet's gate is `fleet-check` on the project
+# VM, and nothing has run this workflow. The deploy-pipeline bead owns finishing it. Until then, treat this
+# file as a specification of the trigger and the command, not as a working pipeline: an unused workflow that
+# nobody has run is a promise nobody keeps.
+name: check
+
+on:
+  push:
+    branches: [ "{{DEFAULT_BRANCH}}" ]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # TODO(founder): pin the action by SHA and confirm the version against ~/fleet/fleet.conf
+      # (FLEET_DENO_VERSION / FLEET_DENO_SHA256). Deliberately not `curl ... | sh`: remote/provision.sh
+      # refuses that shape too, because it runs a floating script with the caller's network access.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.7
+      - name: full gate
+        run: bash tools/full-gate.sh

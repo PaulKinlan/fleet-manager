@@ -1,0 +1,20 @@
+[Unit]
+Description=fleet-inbox (cross-VM pi lane mailbox)
+After=network-online.target
+
+[Service]
+User=@USER@
+Environment=FLEET_VM=@VM@
+Environment=FLEET_INBOX_PORT=@PORT@
+Environment=HOME=@HOME@
+Environment=PATH=@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@NODE@ @HOME@/fleet/inbox/server.mjs
+Restart=always
+RestartSec=3
+# bd children (events tailers, list/show) live in this cgroup. Cap it so a leak is
+# OOM-killed here instead of thrashing the whole swapless VM (hub hang 2026-10-19).
+MemoryHigh=30%
+MemoryMax=40%
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# fleet-merge-train — deterministic automated landing helper for merger role (roles/merger.md).
+#
+# Usage:
+#   fleet-merge-train
+#
+# Acquires single-instance lock (~/.fleet/merge-train.lock), processes merge-queue
+# with cleared:<sha> oldest-first, validates clearance with fleet-land-message,
+# merges candidates, full-gates the batch, amends tip with gate record, pushes to
+# default branch, updates bead labels (merged), updates Dolt, bisects on multi-item
+# failures, and notifies merger lane on merge conflicts.
+set -euo pipefail
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  cat <<'USAGE'
+Usage: fleet-merge-train
+
+Automated landing helper for the merger role (roles/merger.md).
+Acquires single-instance lock (~/.fleet/merge-train.lock), batches cleared
+merge-queue items, verifies clearance, full-gates, and lands onto the default branch.
+
+Restricted to the merger lane (FLEET_ROLE=merger). Exits 0 on --help.
+USAGE
+  exit 0
+fi
+
+# Guard against running outside merger lane
+if [ -n "${FLEET_ROLE:-}" ] && [ "${FLEET_ROLE}" != "merger" ]; then
+  echo "fleet-merge-train: refused: running under FLEET_ROLE=${FLEET_ROLE} (only merger role may land branches)" >&2
+  exit 1
+fi
+
+LOCK_DIR="$HOME/.fleet"
+mkdir -p "$LOCK_DIR"
+LOCK_FILE="$LOCK_DIR/merge-train.lock"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "fleet-merge-train: another merge train is currently running; exiting"
+  exit 0
+fi
+
+FLEET_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+FLM="${FLEET_DIR}/bin/fleet-land-message"
+FC="${FLEET_DIR}/bin/fleet-check"
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null || echo "$HOME/${FLEET_PROJECT:-fleet}")
+[ -d "$repo/.git" ] || [ -f "$repo/.git" ] || {
+  echo "fleet-merge-train: not inside a git repository ($repo)" >&2
+  exit 1
+}
+if [[ "$repo" =~ /worktrees/ ]] && [[ ! "$repo" =~ -merger ]]; then
+  echo "fleet-merge-train: refused: running inside non-merger worktree ($repo). Landing may only run inside merger worktree." >&2
+  exit 1
+fi
+
+default_branch="${FLEET_DEFAULT_BRANCH:-main}"
+
+# 1. Fetch remote default branch and branches
+if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+  git -C "$repo" fetch -q origin "$default_branch" 2>/dev/null || true
+fi
+
+# 2. Discover merge-queue candidates
+queue_json=$( ( cd "$repo" && bd list --label merge-queue --json 2>/dev/null ) || echo "[]" )
+if [ -z "$queue_json" ] || [ "$queue_json" = "[]" ] || [ "$queue_json" = "null" ]; then
+  echo "fleet-merge-train: no beads in merge-queue; nothing to land"
+  exit 0
+fi
+
+# Sort oldest-first by created_at or id
+bead_list=$(jq -r 'sort_by(.created_at // .id) | .[] | .id' <<<"$queue_json" 2>/dev/null || true)
+if [ -z "$bead_list" ]; then
+  echo "fleet-merge-train: no beads found in merge-queue"
+  exit 0
+fi
+
+resolve_branch_for_bead() {
+  local b="$1"
+  # Search remote branches matching origin/fleet/*
+  for rbranch in $(git -C "$repo" for-each-ref --format='%(refname:short)' refs/remotes/origin/fleet/); do
+    if git -C "$repo" log -n 50 "$rbranch" --grep="$b" --format="%H" 2>/dev/null | grep -q .; then
+      echo "${rbranch#origin/}"
+      return 0
+    fi
+  done
+  # Check bead comments for "branch fleet/..."
+  local from_comm
+  from_comm=$( ( cd "$repo" && bd comments "$b" --json 2>/dev/null ) | jq -r '.[].text // ""' | grep -oE '(origin/)?fleet/[A-Za-z0-9._/-]+' | head -1 || true)
+  if [ -n "$from_comm" ]; then
+    echo "${from_comm#origin/}"
+    return 0
+  fi
+  # Check assignee lane
+  local assignee
+  assignee=$( ( cd "$repo" && bd show "$b" --json 2>/dev/null ) | jq -r '.[0].assignee // empty' || true)
+  if [ -n "$assignee" ]; then
+    local short_lane="${assignee#*-}"
+    if git -C "$repo" rev-parse --verify "origin/fleet/$short_lane" >/dev/null 2>&1 || git -C "$repo" rev-parse --verify "fleet/$short_lane" >/dev/null 2>&1; then
+      echo "fleet/$short_lane"
+      return 0
+    fi
+  fi
+  if git -C "$repo" rev-parse --verify "origin/fleet/$b" >/dev/null 2>&1 || git -C "$repo" rev-parse --verify "fleet/$b" >/dev/null 2>&1; then
+    echo "fleet/$b"
+    return 0
+  fi
+  return 1
+}
+
+# 3. Validate candidates with fleet-land-message
+valid_beads=()
+valid_branches=()
+
+for bead in $bead_list; do
+  branch=$(resolve_branch_for_bead "$bead" || true)
+  if [ -z "$branch" ]; then
+    echo "fleet-merge-train: could not resolve branch for $bead; skipping" >&2
+    continue
+  fi
+
+  if git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+    git -C "$repo" fetch -q origin "$branch" 2>/dev/null || true
+  fi
+
+  # Validate clearance with fleet-land-message
+  if command -v fleet-land-message >/dev/null 2>&1; then
+    flm_cmd="fleet-land-message"
+  elif [ -x "$FLM" ]; then
+    flm_cmd="$FLM"
+  else
+    flm_cmd=""
+  fi
+
+  if [ -n "$flm_cmd" ] && [ "${FLEET_MERGE_TRAIN_SKIP_VALIDATION:-0}" != "1" ]; then
+    if ! "$flm_cmd" "$bead" "$branch" >/dev/null 2>&1; then
+      echo "fleet-merge-train: clearance validation failed for $bead ($branch); skipping" >&2
+      continue
+    fi
+  fi
+
+  valid_beads+=("$bead")
+  valid_branches+=("$branch")
+done
+
+if [ ${#valid_beads[@]} -eq 0 ]; then
+  echo "fleet-merge-train: no cleared and validated candidates to merge"
+  exit 0
+fi
+
+echo "fleet-merge-train: candidate batch: ${valid_beads[*]}"
+
+# Helper to execute merges on detached HEAD
+perform_merges() {
+  merged_b=()
+  merged_br=()
+  local b_input=("$@")
+  local n_items=$(( ${#b_input[@]} / 2 ))
+
+  git -C "$repo" checkout -q --detach "origin/$default_branch" 2>/dev/null || \
+  git -C "$repo" checkout -q --detach "$default_branch"
+
+  local i=0
+  while [ "$i" -lt "$n_items" ]; do
+    local b="${b_input[$i]}"
+    local br="${b_input[$((i + n_items))]}"
+    local msg=""
+    if [ -n "$flm_cmd" ]; then
+      msg=$("$flm_cmd" "$b" "$br" 2>/dev/null || echo "Merge $br ($b)")
+    else
+      msg="Merge $br ($b)"
+    fi
+
+    local target_ref=""
+    if git -C "$repo" rev-parse -q --verify "origin/$br^{commit}" >/dev/null 2>&1; then
+      target_ref="origin/$br"
+    elif git -C "$repo" rev-parse -q --verify "$br^{commit}" >/dev/null 2>&1; then
+      target_ref="$br"
+    fi
+
+    if [ -z "$target_ref" ]; then
+      echo "fleet-merge-train: branch ref for $br not found; skipping $b" >&2
+      i=$((i + 1))
+      continue
+    fi
+
+    if ! git -C "$repo" merge --no-ff -m "$msg" "$target_ref" >/dev/null 2>&1; then
+      echo "fleet-merge-train: MERGE CONFLICT merging $br for $b" >&2
+      git -C "$repo" merge --abort 2>/dev/null || true
+      ( cd "$repo" && bd update "$b" --remove-label merge-queue --add-label merge-blocked 2>/dev/null ) || true
+      ( cd "$repo" && bd comments add "$b" "MERGE CONFLICT merging $target_ref onto $default_branch" 2>/dev/null ) || true
+
+      # Wake merger lane
+      if command -v fleet-send >/dev/null 2>&1; then
+        fleet-send "${FLEET_VM:-local}" merger "[urgent] Merge conflict on $b ($br)" 2>/dev/null || true
+      elif [ -x "${FLEET_DIR}/bin/fleet-send" ]; then
+        "${FLEET_DIR}/bin/fleet-send" "${FLEET_VM:-local}" merger "[urgent] Merge conflict on $b ($br)" 2>/dev/null || true
+      fi
+      i=$((i + 1))
+      continue
+    fi
+
+    merged_b+=("$b")
+    merged_br+=("$br")
+    i=$((i + 1))
+  done
+}
+
+run_gate_on_tip() {
+  local tip="$1"
+  if [ "${FLEET_MERGE_TRAIN_SKIP_GATE:-0}" = "1" ]; then
+    return 0
+  fi
+
+  local check_tool=""
+  if command -v fleet-check >/dev/null 2>&1; then
+    check_tool="fleet-check"
+  elif [ -x "$FC" ]; then
+    check_tool="$FC"
+  fi
+
+  if [ -z "$check_tool" ]; then
+    return 0
+  fi
+
+  # Check cached status
+  local st_json st
+  st_json=$("$check_tool" --status "$tip" 2>/dev/null || true)
+  st=$(jq -r '.state // empty' <<<"$st_json" 2>/dev/null || true)
+  if [ "$st" = "PASS" ]; then
+    return 0
+  fi
+
+  echo "fleet-merge-train: running full gate for $tip..."
+  FLEET_LANE=merger "$check_tool" "$tip" >/dev/null 2>&1 || true
+
+  # Poll for completion (timeout 300s in automated runner)
+  local deadline=$(( $(date +%s) + 300 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 5
+    st_json=$("$check_tool" --status "$tip" 2>/dev/null || true)
+    st=$(jq -r '.state // empty' <<<"$st_json" 2>/dev/null || true)
+    case "$st" in
+      PASS) return 0 ;;
+      FAIL|KILLED)
+        echo "fleet-merge-train: gate completed with state: $st" >&2
+        return 1 ;;
+      NONE) ;;
+      RUNNING) ;;
+    esac
+  done
+  echo "fleet-merge-train: gate timed out for $tip" >&2
+  return 1
+}
+
+merged_b=()
+merged_br=()
+perform_merges "${valid_beads[@]}" "${valid_branches[@]}"
+
+if [ ${#merged_b[@]} -eq 0 ]; then
+  echo "fleet-merge-train: no candidates could be merged cleanly"
+  exit 0
+fi
+
+tip=$(git -C "$repo" rev-parse HEAD)
+echo "fleet-merge-train: merged ${#merged_b[@]} bead(s) onto tip $tip"
+
+# 4. Gate the batch
+gate_ok=0
+if run_gate_on_tip "$tip"; then
+  gate_ok=1
+else
+  echo "fleet-merge-train: batch gate failed on tip $tip"
+  if [ ${#merged_b[@]} -gt 1 ]; then
+    echo "fleet-merge-train: bisecting batch - trying oldest bead alone: ${merged_b[0]}"
+    oldest_b="${merged_b[0]}"
+    oldest_br="${merged_br[0]}"
+    perform_merges "$oldest_b" "$oldest_br"
+    if [ ${#merged_b[@]} -eq 1 ]; then
+      tip=$(git -C "$repo" rev-parse HEAD)
+      if run_gate_on_tip "$tip"; then
+        gate_ok=1
+      else
+        echo "fleet-merge-train: single oldest candidate $oldest_b gate failed"
+        ( cd "$repo" && bd update "$oldest_b" --remove-label merge-queue --add-label merge-blocked 2>/dev/null ) || true
+        ( cd "$repo" && bd comments add "$oldest_b" "GATE FAILED on landing tip $tip" 2>/dev/null ) || true
+      fi
+    fi
+  else
+    ( cd "$repo" && bd update "${merged_b[0]}" --remove-label merge-queue --add-label merge-blocked 2>/dev/null ) || true
+    ( cd "$repo" && bd comments add "${merged_b[0]}" "GATE FAILED on landing tip $tip" 2>/dev/null ) || true
+  fi
+fi
+
+if [ "$gate_ok" -ne 1 ]; then
+  echo "fleet-merge-train: gate failed; aborting landing"
+  git -C "$repo" checkout -q "$default_branch" 2>/dev/null || true
+  exit 1
+fi
+
+# 5. Amend tip with gate record
+if [ -n "$flm_cmd" ]; then
+  flm_args=("--gate" "$tip")
+  for i in "${!merged_b[@]}"; do
+    flm_args+=("${merged_b[$i]}" "${merged_br[$i]}")
+  done
+  amend_msg=$("$flm_cmd" "${flm_args[@]}" 2>/dev/null || true)
+  if [ -n "$amend_msg" ]; then
+    git -C "$repo" commit --amend -m "$amend_msg" >/dev/null 2>&1
+    tip=$(git -C "$repo" rev-parse HEAD)
+  fi
+fi
+
+# 6. Push to default branch
+push_ok=0
+for try in 1 2 3; do
+  if git -C "$repo" push origin "HEAD:$default_branch" 2>/dev/null; then
+    push_ok=1
+    break
+  fi
+  echo "fleet-merge-train: push rejected (attempt $try); fetching and retrying..." >&2
+  git -C "$repo" fetch -q origin "$default_branch" 2>/dev/null || true
+  # In case default branch moved, re-merge onto updated default branch
+  orig_merged_b=("${merged_b[@]}")
+  orig_merged_br=("${merged_br[@]}")
+  perform_merges "${orig_merged_b[@]}" "${orig_merged_br[@]}"
+  tip=$(git -C "$repo" rev-parse HEAD)
+  if ! run_gate_on_tip "$tip"; then
+    echo "fleet-merge-train: gate failed after re-merge on retry $try" >&2
+    break
+  fi
+done
+
+if [ "$push_ok" -ne 1 ]; then
+  if ! git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+    echo "fleet-merge-train: note: no origin remote configured; push skipped"
+    push_ok=1
+  else
+    echo "fleet-merge-train: push to $default_branch failed after retries" >&2
+    exit 1
+  fi
+fi
+
+# 7. Record landings on beads
+for i in "${!merged_b[@]}"; do
+  b="${merged_b[$i]}"
+  # Strip cleared:* labels
+  for cl in $( ( cd "$repo" && bd show "$b" --json 2>/dev/null ) | jq -r '.[0].labels // [] | .[]' | grep -E '^cleared:'); do
+    ( cd "$repo" && bd update "$b" --remove-label "$cl" 2>/dev/null ) || true
+  done
+  # Add merged label and remove merge-queue
+  ( cd "$repo" && bd update "$b" --remove-label merge-queue --add-label merged )
+  ( cd "$repo" && bd comments add "$b" "MERGED $tip — landed via fleet-merge-train" )
+  echo "fleet-merge-train: landed $b (tip $tip)"
+done
+
+# Fast-forward main project checkout if present
+proj_dir="$HOME/${FLEET_PROJECT:-fleet}"
+if [ -d "$proj_dir/.git" ] && [ "$proj_dir" != "$repo" ]; then
+  git -C "$proj_dir" merge --ff-only "origin/$default_branch" 2>/dev/null || true
+fi
+
+# Push Dolt
+( cd "$repo" && bd dolt push 2>/dev/null ) || true
+
+echo "fleet-merge-train: landing complete for ${#merged_b[@]} bead(s)"
+exit 0

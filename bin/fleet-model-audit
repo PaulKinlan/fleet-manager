@@ -1,0 +1,561 @@
+#!/usr/bin/env bash
+# fleet-model-audit - was the model that ran the model that was asked for? (fleet-r3j4)
+#
+# WHY THIS EXISTS. A subagent dispatch with an EXPLICIT model can be SILENTLY SUBSTITUTED when the requested
+# provider is unavailable: the run does not fail, reports no error, and the record's requestedModel is then
+# overwritten with the SUBSTITUTE. Measured 2026-10-11 on run da32bc46: a request for
+# qwen-token-plan-individual/qwen3.8-max ran on antigravity/gemini-3.8-flash and the string "qwen" appears in NO
+# file of that run directory. The runner already checks 'pi --list-models', which only proves the model is
+# LISTED - it cannot express this failure. The fleet's review rule needs a different model family from the
+# author, so an unattributable verdict is not the review it claims to be.
+#
+# THE RULE THIS TOOL OBEYS: it reports what it can ESTABLISH and says UNKNOWN when it cannot, and the exit code
+# follows the same precedence everywhere (MISMATCH > UNKNOWN > MATCH), so a caller that reads only the exit
+# code can never mistake "I could not tell" for "fine". Two consequences that a review of the first version had
+# to point out, and which are now structural:
+#   - requestedModel is NOT evidence of what ran (it is the field the substitution overwrites), so it is never
+#     used as an observation. A record that names no OBSERVED model is UNKNOWN, not a match.
+#   - an observation that CONTRADICTS the record is a MISMATCH, not a note. A comment printed beside a MATCH
+#     is a verdict that cannot be acted on.
+#
+# WHAT A LANE CAN AND CANNOT BE ASKED (fleet-kf7u). <lane>.model is NOT a record of the ask: run-lane.sh
+# rewrites it on every start and on every failover to another provider, so it is a MUTABLE CURRENT-MODEL
+# POINTER and every overwrite destroys the previous value. Two useful questions remain, and the tool answers
+# exactly these and says which one it answered:
+#   lane <name>              the pointer vs what its MOST RECENT turn ran - catches a lane pointed at X whose
+#                            last turn ran Y;
+#   lane <name> --asked M    EVERY recorded turn against M - catches a lane that ran turns on a model nobody
+#                            asked for (measured: imp-cad and imp-ejdw each ran a turn on kimi/k3).
+# A true asked-vs-ran record does not exist yet; that is fleet-kf7u, and this tool must not pretend otherwise.
+#
+# USAGE
+#   fleet-model-audit run  <run-dir|run-id> --asked <provider/model>   audit one subagent run
+#   fleet-model-audit lane <lane-name> [--asked <model>]               audit a lane
+#   fleet-model-audit --all                every lane that has a model pointer: pointer vs its most recent turn
+#                                          (use `lane <name> --asked M` to check a lane's whole history)
+#
+# EXIT: 0 = the asked model is what ran; 1 = MISMATCH (an observation says a different model ran); 2 = usage;
+#       3 = UNKNOWN (the tool cannot establish it). 3 IS NEVER A PASS.
+set -uo pipefail
+
+LANES=${FLEET_LANES_DIR:-$HOME/.fleet/lanes}
+RUNS=${FLEET_RUNS_DIR:-/tmp/pi-subagents-uid-$(id -u)/async-subagent-runs}
+THINK=':(off|minimal|low|medium|high|xhigh|max)$'
+
+say() { printf '%s\n' "$*"; }
+usage() { sed -n '/^# USAGE/,/^#$/p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { say "fleet-model-audit: $*" >&2; exit 2; }
+
+# trim is for a COMMAND-LINE argument, where a user's own padding is not a record. It must NOT be used to read a
+# value that is being COMPARED: it strips tabs and spaces as well as newlines, which silently normalised a pointer
+# into a match (review P1, round 7).
+trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; s=${s%"${s##*[![:space:]]}"}; printf '%s' "$s"; }
+strip_thinking() { printf '%s' "$1" | sed -E "s/${THINK}//"; }
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+# compare <asked> <observed> -> MATCH | CASE | DIFFERENT | EMPTY
+# A thinking suffix is how a model was asked to run, not a different model. Case is NOT folded into a match:
+# ids in this fleet carry mixed case, so a case-only difference is a difference we cannot resolve, and it is
+# reported as CASE (UNKNOWN) rather than as either a match or a substitution.
+compare() {
+  local a b; a=$(strip_thinking "$1"); b=$(strip_thinking "$2")
+  if [ -z "$a" ] || [ -z "$b" ]; then printf 'EMPTY'; return; fi
+  [ "$a" = "$b" ] && { printf 'MATCH'; return; }
+  [ "$(lower "$a")" = "$(lower "$b")" ] && { printf 'CASE'; return; }
+  printf 'DIFFERENT'
+}
+
+# every model an observation file names, one per line, in order
+models_in() {  # <events.jsonl> -> the DECODED model of every JSON object line that has one, or UNPARSEABLE
+  # NOT A REGEX (review P2, round 5, MEASURED): scanning raw bytes for a literal "model" cannot see
+  # {"mod\u0065l":"kimi/k3"} or {"model"<TAB>:<TAB>"kimi/k3"}, so a contradictory event was silently invisible and
+  # the run reported MATCH. Every line is PARSED, so the key is whatever it decodes to - and a line that is not a
+  # JSON object is reported as UNPARSEABLE rather than skipped, because an unreadable event could hide exactly the
+  # contradiction this function exists to find.
+  local f=$1 line m
+  while IFS= read -r line || [ -n "$line" ]; do
+    # EVERY UNREADABLE LINE RECORDS ITSELF AND CONTINUES (review P2, round 8, MEASURED): the blank branch was
+    # changed to continue one round ago and the five parse-failure branches beside it were left returning, so the
+    # SAME file could still hide a later contradiction behind a malformed line ({"at":"t"} GARBAGE followed by
+    # {"model":"q/other"} reported 3 where the mismatch is the finding) - a rule applied to one branch of a case
+    # and not to its siblings, which is the failure mode this whole bead has been about.
+    # A BLANK LINE IS NOT "NOTHING TO CHECK" (review P2, round 6): the lane history path treats an empty line as
+    # UNKNOWN, and the events file is held to the same policy - skipping it let an events file whose valid events
+    # are separated by a blank line report a clean MATCH while a line in it was never examined. (A single trailing
+    # newline is not a blank line; a doubled one is a gap, and a gap is what this refuses.)
+    # AND IT MUST NOT STOP THE PARSE EITHER (review P2, round 7, MEASURED): returning here meant a blank line hid
+    # every event after it - a blank line followed by an event naming a DIFFERENT model reported UNKNOWN where the
+    # mismatch is the finding, and the stated precedence is MISMATCH over UNKNOWN. The gap is recorded and the
+    # rest of the file is still read.
+    [ -n "$line" ] || { printf 'UNPARSEABLE|%s\n' "a blank line, which is not a JSONL record"; continue; }
+    # EXACTLY ONE COMPLETE JSON OBJECT, the same rule turn_model learned in round 4 and this parser still did not
+    # have (review P1, round 7, MEASURED): `jq -r 'type'` PRINTS the first value and only then fails on trailing
+    # garbage, so {"at":"t1"} GARBAGE matched the "object" arm and then a second jq call failed on `has("model")`,
+    # whose `|| continue` SKIPPED the line - a line that cannot be read looked exactly like a line with nothing to
+    # read. Both shapes were measured returning rc 0 MATCH, including {"model":"kimi/k3"} GARBAGE, where the
+    # events named a model that disagrees with the ask and the run still reported a match.
+    if ! printf '%s' "$line" | jq -se 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+      printf 'UNPARSEABLE|%s\n' "a line that is not exactly one JSON object"; continue
+    fi
+    # PRESENT BUT UNUSABLE IS NOT THE SAME AS ABSENT (review P2, round 5): an object with NO "model" property may
+    # legitimately be metadata and can be ignored, but one that HAS the property carrying null, false, "" or a
+    # number is an event whose observation cannot be read, and `.model // empty` skipped the type check entirely -
+    # so a contradiction could hide behind an unusable field.
+    printf '%s' "$line" | jq -e 'has("model")' >/dev/null 2>&1 || continue
+    m=$(printf '%s' "$line" | jq -r '.model // empty' 2>/dev/null) || { printf 'UNPARSEABLE|%s\n' "a line that is not valid JSON"; continue; }
+    # The in-jq test first, for the reason given in run mode: a control character at the END of the value is
+    # stripped by the command substitution before any bash check can see it (review P1, round 5).
+    if printf '%s' "$line" | jq -e '.model | test("[\u0000-\u001f\u007f]")' >/dev/null 2>&1; then
+      printf 'UNPARSEABLE|%s\n' "a model carrying a control character"; continue
+    fi
+    if [ -z "$m" ] || [ "$(printf '%s' "$line" | jq -r '.model | type' 2>/dev/null)" != "string" ]; then
+      printf 'UNPARSEABLE|%s\n' "a model field that is present but not a usable string"; continue
+    fi
+    # The events are held to the SAME value rule as the records: a coerced, control-bearing or otherwise
+    # unrepresentable model is not a fact about what ran (review P2, round 5).
+    if [ -n "$m" ]; then
+      [ "$(printf '%s' "$line" | jq -r '.model | type' 2>/dev/null)" = "string" ] || { printf 'UNPARSEABLE\n'; continue; }
+      value_is_plain "$m" || { printf 'UNPARSEABLE|%s\n' "a model carrying a control character"; continue; }
+    fi
+    # THE STATUS AND THE VALUE MUST NOT SHARE A NAMESPACE (review P2, round 7): a real model whose text begins
+    # "UNPARSEABLE|" was filtered out by the caller as if it were an error marker, so an event naming a model that
+    # DISAGREES with the ask was silently dropped and the run reported UNKNOWN where the mismatch is the finding.
+    # Every line now carries an explicit status prefix - OK| for a model, UNPARSEABLE| for a gap - so the model's
+    # own text can say anything (it is one line by construction: control characters and newlines are refused
+    # before it is emitted) without colliding with the protocol.
+    [ -n "$m" ] && printf 'OK|%s\n' "$m"
+  done < "$f"
+  return 0
+}
+
+# trust_bytes <file> <what> -> 0 trustworthy, 1 refused (the note is recorded here)
+# value_is_plain <value> -> 0 when it is a plain string with no control characters (NUL, C0 and DEL)
+# ONE helper for both modes: the lane mode and the run mode each hand-wrote this rule and one of them rejected
+# every record, which is what writing the same check twice buys (review P2, round 5).
+value_is_plain() {
+  case "$1" in
+    *[$'\001'-$'\037']*|*$'\177'*) return 1 ;;
+  esac
+  return 0
+}
+
+trust_bytes() {
+  local f=$1 what=$2
+  [ -f "$f" ] || return 0
+  if [ "$(wc -c < "$f")" != "$(tr -d '\0' < "$f" | wc -c)" ]; then
+    note_unk "$what $f contains a NUL byte, which a shell read cannot preserve, so its contents cannot be trusted"
+    return 1
+  fi
+  if command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t UTF-8 < "$f" >/dev/null 2>&1 || {
+      note_unk "$what $f is not valid UTF-8, and jq would silently replace the malformed byte with U+FFFD, so a comparison against it is not a comparison of the same bytes"
+      return 1
+    }
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' < "$f" 2>/dev/null || {
+      note_unk "$what $f is not valid UTF-8 (python3 decode), and jq would silently replace the malformed byte with U+FFFD, so a comparison against it is not a comparison of the same bytes"
+      return 1
+    }
+  else
+    # FAIL CLOSED. This used to warn once and continue, which is a fail-OPEN: on a host without iconv a malformed
+    # byte is normalised by jq and can compare equal to a different value (review round 5, MEASURED with iconv
+    # hidden from PATH: rc 0 MATCH on a record carrying a raw 0xFF against a pointer holding the real U+FFFD). A
+    # host where the encoding cannot be checked is a host where the comparison cannot be trusted.
+    note_unk "$what $f cannot be checked for valid UTF-8 on this host (neither iconv nor python3 is available), and jq would silently replace a malformed byte with U+FFFD, so a comparison against it cannot be trusted"
+    return 1
+  fi
+  return 0
+}
+
+# dup_model_keys <line> -> 0 when the line carries MORE THAN ONE "model" key
+# jq cannot see duplicates because it collapses them silently to the last one - MEASURED (review round 5):
+# {"model":"kimi/k3","model":"zai/glm-5.3"} MATCHED a zai/glm-5.3 pointer while also saying kimi/k3, and reversing
+# the order flipped the answer to MISMATCH. An answer that depends on key order inside a record that contradicts
+# itself is not an answer. Counted textually because jq has already lost the information. Stated limit: a value
+# containing the literal `"model":` is refused too, which is the safe direction.
+dup_keys() {   # <line> -> 0 duplicates FOUND, 1 none, 2 CANNOT BE CHECKED (the caller reports UNKNOWN)
+  # A REAL PARSER, because nothing else can see an escaped spelling: {"model":"a","\u006dodel":"b"} decoded to two
+  # "model" pairs and jq kept the last, so the tool returned rc 0 MATCH on a record that contradicted itself
+  # (review round 5, MEASURED). python3's object_pairs_hook receives the PAIRS, before any dict collapses them, so
+  # it sees the duplicate whatever it was written as.
+  #
+  # NO HEURISTIC FALLBACK. A textual count cannot see an escaped duplicate, and jq cannot see ANY duplicate (they
+  # are collapsed before jq sees the object), so without the parser the question CANNOT BE ANSWERED - and a stated
+  # limit is still a false match, which is the whole subject of this bead. The caller makes that an UNKNOWN with
+  # the reason (review P2, round 5, on the reviewer's ruling).
+  if ! command -v python3 >/dev/null 2>&1; then return 2; fi
+  if printf '%s\n' "$1" | python3 -c 'import json, sys
+dup = []
+def hook(pairs):
+    names = [k for k, _ in pairs]
+    dup.extend(n for n in set(names) if names.count(n) > 1)
+    return dict(pairs)
+try:
+    json.loads(sys.stdin.readline(), object_pairs_hook=hook)
+except Exception:
+    sys.exit(0)
+sys.exit(1 if dup else 0)'; then return 1; else return 0; fi
+}
+
+# dup_keys_file <file> -> 0 when any key name in the file is duplicated, or when it CANNOT BE CHECKED
+# Unlike the line-level check this parses the WHOLE file, so a duplicate nested inside it (two "model" keys inside
+# steps[0], or two "steps" keys) is found - jq collapses those before anything can compare them (review P2, round
+# 5).
+
+dup_keys_file() {  # <file> -> 0 duplicates FOUND, 1 none, 2 CANNOT BE CHECKED (the caller reports UNKNOWN)
+  # Parses the WHOLE file, so a duplicate NESTED inside it - two "model" keys within steps[0], or two "steps"
+  # keys - is found, where the line-level rule in lane mode never looked (review P2, round 5). Same no-fallback
+  # rule and the same reason.
+  if ! command -v python3 >/dev/null 2>&1; then return 2; fi
+  if python3 -c 'import json, sys
+dup = []
+def hook(pairs):
+    names = [k for k, _ in pairs]
+    dup.extend(n for n in set(names) if names.count(n) > 1)
+    return dict(pairs)
+try:
+    json.load(open(sys.argv[1]), object_pairs_hook=hook)
+except Exception:
+    sys.exit(0)
+sys.exit(1 if dup else 0)' "$1"; then return 1; else return 0; fi
+}
+
+turn_model() {  # <line> -> the model, or EMPTY unless the line is EXACTLY one JSON object with a string model
+  # jq, not a regex: a regex extracted a matching SUBSTRING, so a truncated record established a MATCH it had
+  # not established. And jq alone is not enough either (review P1, round 3, both of these):
+  #   - it emits the model from a complete FIRST value and only THEN fails on trailing garbage, so
+  #     '{"model":"zai/glm-5.3"} garbage' matched while the line is not a record at all. -e plus requiring
+  #     exactly one output line makes the parse all-or-nothing: a value printed before an error is discarded.
+  #   - a control character inside the model ({"model":"zai/glm-5.3\n"}) is unescaped by -r and then STRIPPED as
+  #     a trailing newline by the command substitution, so the observed string compared equal to one without it.
+  #     A model id containing a control character is not a usable id, so it is UNKNOWN rather than silently
+  #     normalised into a match.
+  local out rc
+  # -s SLURPS the line into an ARRAY of values, so `length == 1` requires the line to be exactly ONE JSON value.
+  # Counting OUTPUT LINES did not: on {"at":"x"} {"model":"zai/glm-5.3"} the first object emits nothing, the second
+  # emits one model, jq succeeds and the count is 1 - so a line that is NOT one turn record could still MATCH in
+  # both lanes (review P1, round 4). The output-line check was the wrong measurement and is gone with it.
+  out=$(printf '%s' "$1" | jq -ser 'if (length == 1)
+        and (.[0] | type == "object")
+        and ((.[0].model | type) == "string")
+        and ((.[0].model | test("[\u0000-\u001f\u007f]")) | not)
+      then .[0].model else empty end' 2>/dev/null)
+  rc=$?
+  [ "$rc" -eq 0 ] || return 0
+  printf '%s' "$out"
+}
+
+# A verdict is accumulated, not exited on the first finding: MISMATCH beats UNKNOWN beats MATCH, and the order
+# is decided in ONE place rather than at each call site.
+MIS=""; UNK=""
+note_mis() { MIS="${MIS:+$MIS; }$1"; }
+note_unk() { UNK="${UNK:+$UNK; }$1"; }
+verdict_line() {  # <asked> <observed|''> <what>
+  case $(compare "$1" "${2:-}") in
+    MATCH) say "MATCH    asked $1, ran $2 ($3)" ;;
+    CASE)  note_unk "asked $1 and observed $2 differ only in CASE ($3): that cannot be resolved here" ;;
+    *)     note_mis "asked $1 but $2 ran ($3)" ;;
+  esac
+}
+finalize() {  # <what>
+  # PRINT EVERYTHING FOUND, THEN let the exit code follow precedence. Returning after the first finding hid the
+  # second: one mismatching turn plus one unreadable turn printed only the mismatch, so the gap was invisible in
+  # the output even though the exit code was right (review P2).
+  local mis=$MIS unk=$UNK
+  if [ -n "$mis" ]; then
+    say "MISMATCH $mis"
+    say "         a result produced by a different model is NOT attributable to the one requested - if this was"
+    say "         a cross-family review, the review rule is not satisfied. Re-dispatch, or record the substitute."
+  fi
+  [ -n "$unk" ] && say "UNKNOWN  $unk"
+  if [ -n "$mis" ]; then return 1; fi
+  if [ -n "$unk" ]; then return 3; fi
+  return 0
+}
+
+run_dir_of() {
+  local x=$1
+  [ -d "$x" ] && { printf '%s' "$x"; return 0; }
+  [ -f "$RUNS/$x/status.json" ] && { printf '%s' "$RUNS/$x"; return 0; }
+  return 1
+}
+
+run_verdict() {  # <run-dir|run-id> <asked>
+  MIS=""; UNK=""
+  local dir observed st ev m ev_models dup_rc ev_dup ev_reasons _l _r
+  dir=$(run_dir_of "$1") || { note_unk "no run directory found for '$1' under $RUNS"; finalize "run $1"; return $?; }
+  st="$dir/status.json"
+  # THE OBSERVED MODEL ONLY. requestedModel is deliberately NOT a fallback: it is the field the substitution
+  # overwrites, so treating it as evidence of what ran would report a match for a record that never observed
+  # anything - a false MATCH in the one place the tool exists to be careful.
+  trust_bytes "$st" "run record" || { finalize "run $1"; return $?; }
+  # EXACTLY ONE COMPLETE OBJECT, the same rule the lane mode learned in round 4: jq prints the first model and only
+  # THEN fails on trailing garbage, and this captured its output without checking the status - so
+  # {"steps":[{"model":"zai/glm-5.3"}]}\nINVALID returned rc 0 MATCH (review round 5, MEASURED).
+  # VALIDATE first, EXTRACT second, so the two failures keep distinct reasons: a file that is not one object and
+  # a file that is one object without a model are different facts, and collapsing them into one message (as a
+  # single jq -e call did) reports the wrong cause for the second - caught by test 3b.
+  if ! jq -se 'length == 1 and (.[0] | type == "object")' "$st" >/dev/null 2>&1; then
+    note_unk "$st is not a single valid JSON object, so the model the run observed cannot be established"
+    finalize "run $1"; return $?
+  fi
+  # DUPLICATE KEYS INSIDE THE STATUS ARE NOT CHECKED BY THE LINE-LEVEL RULE (review P2, round 5): the duplicate
+  # detection ran on a turn line in lane mode, and status.json was never checked at all, so
+  # {"steps":[{"model":"a","model":"b"}]} collapsed inside jq and was compared.
+  dup_rc=0; dup_keys_file "$st" || dup_rc=$?
+  if [ "$dup_rc" = 0 ]; then
+    note_unk "$st carries a duplicate key (possibly nested, and possibly an escaped spelling of one), which jq silently collapses to the last, so the model the run reported is not established"
+    finalize "run $1"; return $?
+  elif [ "$dup_rc" = 2 ]; then
+    note_unk "$st cannot be checked for duplicate keys on this host (no parser that exposes the key PAIRS is available: jq collapses duplicates before it sees the object), so whether its model is the last of several is not established"
+    finalize "run $1"; return $?
+  fi
+  # THE VALUE MUST BE A PLAIN STRING (review P2, round 5, MEASURED): lane mode requires a string with no control
+  # characters and run mode required neither, so {"steps":[{"model":12345}]} coerced to "12345" and MATCHED an ask
+  # of 12345, and a control-bearing value would have been compared just as blindly. That asymmetry is the same one
+  # that let the prefix bug survive in run mode a round earlier, so both modes now apply the same rule - and the
+  # control-character test is done in bash rather than as a second jq regex, because hand-writing the escape twice
+  # is how the first version of this check rejected EVERY record, clean ones included.
+  if [ -n "$(jq -r '.steps[0].model // empty | tostring' "$st" 2>/dev/null)" ] \
+     && [ "$(jq -r '.steps[0].model | type' "$st" 2>/dev/null)" != "string" ]; then
+    note_unk "$st names an observed model that is not a plain string (a number or an object), so what the run observed cannot be established"
+    finalize "run $1"; return $?
+  fi
+  # VALIDATE THE DECODED VALUE INSIDE jq (review P1, round 5, MEASURED): `$(jq -r ...)` STRIPS a trailing newline
+  # and drops NUL before bash can see them, so a value ending in a control character was compared as if it ended
+  # in the visible text - a valid "zai/glm-5.3\n" matched --asked zai/glm-5.3. jq sees the true decoded string, so
+  # the test has to happen there, and the bash check below stays only as a second look for a control in the middle.
+  if jq -e '(.steps[0].model // empty) | (type == "string") and (test("[\u0000-\u001f\u007f]"))' "$st" >/dev/null 2>&1; then
+    note_unk "$st names an observed model carrying a control character (NUL, a C0 control or DEL), which cannot be compared faithfully"
+    finalize "run $1"; return $?
+  fi
+  if ! value_is_plain "$(jq -r '.steps[0].model // empty' "$st" 2>/dev/null)"; then
+    note_unk "$st names an observed model carrying a control character (NUL, a C0 control or DEL), which cannot be compared faithfully"
+    finalize "run $1"; return $?
+  fi
+  observed=$(jq -r '.steps[0].model // empty' "$st" 2>/dev/null)
+  if [ ! -f "$st" ]; then
+    note_unk "$st does not exist, so what actually ran is not recorded here"
+  elif [ -z "$observed" ]; then
+    note_unk "$st names no observed model (steps[0].model is absent or empty)"
+  else
+    verdict_line "$2" "$observed" "$dir"
+  fi
+  # Observed events CONTRADICTING the record are evidence, not a note.
+  ev="$dir/events.jsonl"
+  if [ -f "$ev" ]; then
+    # The events carry the same weight as the record, so they get the same byte-level checks before anything
+    # reads them (review P2, round 5): an invalid UTF-8 event would otherwise be normalised by jq exactly as an
+    # invalid UTF-8 record was.
+    trust_bytes "$ev" "the events for $dir" || { finalize "run $1"; return $?; }
+    # THE SAME DUPLICATE RULE AS THE STATUS (review P2, round 5): I applied the whole-file check to status.json and
+    # left it missing here, which is the asymmetry that keeps producing these findings - a rule learned in one
+    # place has to be applied to its sibling in the same breath.
+    # PER LINE, because a JSONL file is a SEQUENCE of values: parsing it as ONE value makes python raise
+    # "Extra data" on the second object, which the helper mapped to duplicate-found and reported every ordinary
+    # multi-event run as UNKNOWN (review P1, round 5). dup_keys (line-level) is the right unit here.
+    ev_dup=1
+    while IFS= read -r _l || [ -n "$_l" ]; do
+      [ -n "$_l" ] || continue
+      dup_keys "$_l"; _r=$?
+      [ "$_r" = 0 ] && { ev_dup=0; break; }
+      [ "$_r" = 2 ] && ev_dup=2
+    done < "$ev"
+    if [ "$ev_dup" = 0 ]; then
+      note_unk "the events in $dir carry a duplicate key (possibly an escaped spelling of one), which jq silently collapses to the last, so what they observed is not established"
+    elif [ "$ev_dup" = 2 ]; then
+      note_unk "the events in $dir cannot be checked for duplicate keys on this host (no parser exposing the key PAIRS is available), so what they observed is not established"
+    fi
+    ev_models=$(models_in "$ev")
+    if grep -q '^UNPARSEABLE|' <<<"$(printf '%s\n' "$ev_models")"; then
+      # An event line that cannot be parsed MIGHT name a different model, so its content could settle the question
+      # and must not be ignored: the run is UNKNOWN, not a MATCH (review P2, round 5).
+      # NAME THE ACTUAL REASON, not the first one that came to mind (review P2, round 5): the marker used to say
+      # "not a JSON object" for every case, so a control character and a malformed line were reported as the same
+      # fault - the same wrong-cause complaint this bead already produced for the run status.
+      ev_reasons=$(printf '%s\n' "$ev_models" | sed -n 's/^UNPARSEABLE|//p' | sort -u | paste -sd'; ' -)
+      note_unk "the events in $dir cannot be read faithfully ($ev_reasons), so whether they contradict $2 cannot be established"
+    fi
+    # NO `for ... in $(...)` HERE (review P1, round 6, MEASURED): an unquoted command substitution performs
+    # PATHNAME EXPANSION on the observed model, so with a file named p/model in the working directory an event
+    # recording p/mod* was expanded into the filename and the run reported rc 0 MATCH for a model it never ran.
+    # The same expansion also splits an ID containing a space, which turns a correct record into a false mismatch.
+    # A `while read` over process substitution takes each line WHOLE, and - unlike a pipeline - keeps MIS/UNK in
+    # this shell where they are read at the end.
+    # DEFENCE IN DEPTH, ON THE PROTOCOL RATHER THAN ON THE VALUE: the loop below receives the model with its OK|
+    # status already stripped, so a line that arrived WITHOUT a status is a bug in this tool and must not be
+    # compared as though it were a model. The first version of this check tested $m INSIDE the loop, where the
+    # prefix is gone by construction, so it flagged every legitimate model and the suite caught it (6a/6b/6c/9I/
+    # 9Y) - a check that could only ever fail, which is the mirror image of the ones this bead is about.
+    if [ -n "$ev_models" ] && grep -qv '^OK|\|^UNPARSEABLE|' <<<"$(printf '%s\n' "$ev_models")" ; then
+      note_unk "an event line arrived without a parse status, which is a bug in this tool and not a fact about the run"
+    fi
+    while IFS= read -r m; do
+      [ -n "$m" ] || continue
+      case $(compare "$2" "$m") in
+        MATCH) : ;;
+        CASE)  note_unk "the events name $m, which differs from $2 only in case" ;;
+        EMPTY) note_unk "the events name a model that cannot be read" ;;
+        *)     note_mis "the events name $m, which is not $2" ;;
+      esac
+    done < <(printf '%s\n' "$ev_models" | sed -n 's/^OK|//p' | sort -u)
+  fi
+  finalize "run $1"
+}
+
+lane_verdict() {  # <lane> [asked] [asked_supplied]
+  MIS=""; UNK=""   # per-call reset: without this, findings from one lane bleed into the next one's verdict
+                   # under --all, so lane B would be reported for lane A's substitution.
+  local lane=$1 asked=${2:-} supplied=${3:-0} tf pf pointer m line seen=0 turns=0 blanks=0
+  tf="$LANES/$lane.turns.jsonl"; pf="$LANES/$lane.model"
+  if [ ! -f "$tf" ]; then
+    note_unk "lane '$lane' has no turn record ($tf), so what it actually ran is not recorded"
+    finalize "lane $lane"; return $?
+  fi
+  # A LITERAL NUL BYTE CANNOT SURVIVE A SHELL READ (review P1, round 4): bash drops it, so a model carrying one
+  # would be compared as the id WITHOUT it and could MATCH. `read` is what the loop uses, so the check has to
+  # happen before the loop and cover the pointer file too, which is read with $(cat ...) and loses NULs the same
+  # way. \`tr -d '\0'\` is the portable test: it removes NULs, so a shorter result means there was one.
+  # The NUL and UTF-8 checks live in trust_bytes so both the lane mode and the run mode apply the same rule.
+  for _f in "$tf" "$pf"; do
+    trust_bytes "$_f" "lane '$lane' record" || { finalize "lane $lane"; return $?; }
+  done
+  if [ "$supplied" = 1 ]; then
+    # ASKED MODE: every recorded turn is checked, which is what catches a lane that ran turns on a model nobody
+    # requested (measured: imp-cad and imp-ejdw each ran a kimi/k3 turn).
+    # '|| [ -n "$line" ]': `read` does NOT process a final line that lacks a newline, so an unterminated last
+    # turn was silently omitted and a mismatching or malformed final record could be missed entirely (review P1).
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ -z "$line" ]; then
+        # A blank line among valid records is a line the run cannot account for (review P1, round 3): skipping it
+        # let matching records separated by a blank line return 0. Counted, and refused below.
+        blanks=$((blanks+1)); continue
+      fi
+      turns=$((turns+1))
+      dup_rc=0; dup_keys "$line" || dup_rc=$?
+      if [ "$dup_rc" = 0 ]; then
+        note_unk "a turn record in lane '$lane' carries a DUPLICATE key (possibly an escaped spelling of one), which jq silently collapses to the last, so the observed model is not established"
+        continue
+      elif [ "$dup_rc" = 2 ]; then
+        note_unk "a turn record in lane '$lane' cannot be checked for duplicate keys on this host (no parser exposing the key PAIRS is available), so the observed model is not established"
+        continue
+      fi
+      m=$(turn_model "$line")
+      if [ -z "$m" ]; then
+        note_unk "a turn record in lane '$lane' is not valid JSON with a string model: $(printf '%s' "$line" | cut -c1-100)"
+        continue
+      fi
+      seen=$((seen+1))
+      case $(compare "$asked" "$m") in
+        MATCH) : ;;
+        CASE)  note_unk "lane '$lane' ran a turn on $m, which differs from $asked only in case" ;;
+        *)     note_mis "lane '$lane' ran a turn on $m, which is not $asked" ;;
+      esac
+    done < "$tf"
+    if [ "$turns" -eq 0 ]; then
+      # An EMPTY (or all-blank) history checked nothing, so it must not read as a pass: zero turns verified is
+      # not the same as every turn matching (review P1).
+      note_unk "lane '$lane' has an EMPTY turn record ($tf), so $asked could not be checked against anything"
+    elif [ "$blanks" -gt 0 ]; then
+      note_unk "lane '$lane' has $blanks blank line(s) among its turn records, so the record cannot be read in full - an unaccounted-for line may have been a turn that ran another model"
+    elif [ "$seen" -gt 0 ] && [ -z "$MIS" ] && [ -z "$UNK" ]; then
+      say "MATCH    asked $asked, and all $seen recorded turn(s) of lane $lane ran on it"
+    fi
+  else
+    # POINTER MODE. <lane>.model is NOT a record of the ask - run-lane.sh rewrites it on every start and on every
+    # failover (fleet-kf7u) - so this compares the CURRENT POINTER with what the most recent turn ran, and says so.
+    # NOT trim (review P1, round 7, MEASURED): trim strips ANY surrounding whitespace, so a pointer file ending in
+    # a TAB compared equal to an ask without it. The writer adds exactly one trailing newline and the command
+    # substitution removes that already, so anything else left on either end means the file does not hold a plain
+    # model id - and that is UNKNOWN, not a value to normalise quietly, because the comparison would otherwise be
+    # against something the file does not contain. (trim is still right for a COMMAND-LINE argument, where the
+    # user's own padding is not a record.)
+    # PRESERVE THE FILE'S TERMINAL BYTES, THEN PERMIT AT MOST THE WRITER'S ONE NEWLINE (review P1, round 8,
+    # MEASURED): `$(cat ...)` removes EVERY terminal newline, so a pointer file holding "p/model\n\n" - a file
+    # with an extra blank line, which is not a plain model id - compared equal to p/model and reported a MATCH.
+    # The previous round fixed the TAB half of this and left the newline half, which is the same defect seen
+    # again: a normalisation applied before the check that was supposed to notice the anomaly. The sentinel
+    # trick below keeps the trailing newlines through the substitution; one is then removed because the writer
+    # (echo) adds exactly one, and anything still left on the end is a refusal rather than a value.
+    pointer=$(cat "$pf" 2>/dev/null; printf '\001')
+    pointer=${pointer%$'\001'}
+    case "$pointer" in *$'\n') pointer=${pointer%$'\n'} ;; esac
+    case "$pointer" in
+      [$' \t\r\v\f']*|*[$' \t\r\v\f'])
+        note_unk "the pointer file $pf is padded with whitespace at one end, so the value it holds is not a plain model id"; finalize "lane $lane"; return $? ;;
+      *[$'\001'-$'\037']*|*[$'\177']*)
+        note_unk "the pointer file $pf carries a control character, which cannot be compared faithfully"; finalize "lane $lane"; return $? ;;
+    esac
+    if [ -z "$pointer" ]; then
+      note_unk "lane '$lane' has no readable model pointer ($pf)"
+    else
+      line=$(tail -1 "$tf")
+      m=$(turn_model "$line")
+      if [ "$(dup_keys "$line"; echo $?)" = 0 ]; then
+        note_unk "the most recent turn record of lane '$lane' carries a DUPLICATE key (possibly an escaped spelling of one), which jq silently collapses to the last, so the observed model is not established"
+      elif [ "$(dup_keys "$line"; echo $?)" = 2 ]; then
+        note_unk "the most recent turn record of lane '$lane' cannot be checked for duplicate keys on this host, so the observed model is not established"
+      elif [ -z "$m" ]; then
+        note_unk "the most recent turn record of lane '$lane' is not valid JSON with a string model, so what it last ran is not recorded"
+      else
+        verdict_line "$pointer" "$m" "lane $lane: current model pointer vs what its most recent turn ran"
+      fi
+    fi
+  fi
+  finalize "lane $lane"
+}
+
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+case $1 in
+  run)
+    shift; [ $# -ge 1 ] || die "run needs a run-dir or run-id"
+    rdir=$1; shift; asked=""
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --asked)
+          # An option with no value must be a usage error, not a shift past the end of the argument list:
+          # 'shift 2' with one argument left fails, shifts nothing, and the loop spins forever.
+          [ $# -ge 2 ] || die "--asked needs a value"
+          asked=$(trim "$2"); shift 2 ;;
+        *) die "unknown option for run: $1" ;;
+      esac
+    done
+    [ -n "$asked" ] || die "run needs a non-empty --asked <provider/model>: the run record cannot be trusted to hold the ask (the extension overwrites it with the substitute)"
+    run_verdict "$rdir" "$asked"; exit $? ;;
+  lane)
+    [ $# -ge 2 ] || die "lane needs a lane name"
+    lname=$2; shift 2; lasked=""; lsupplied=0
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --asked) [ $# -ge 2 ] || die "--asked needs a value"; lasked=$(trim "$2"); lsupplied=1; shift 2 ;;
+        *) die "unknown option for lane: $1" ;;
+      esac
+    done
+    # Whether --asked was SUPPLIED is tracked separately from its value: '--asked ""' used to trim to empty and
+    # fall through into pointer mode, so a caller who asked for a history check got a pointer check that could
+    # exit 0 while the recorded history contradicted it (review P1).
+    if [ "$lsupplied" = 1 ] && [ -z "$lasked" ]; then
+      die "--asked needs a non-empty model (an empty ask cannot be checked against anything)"
+    fi
+    lane_verdict "$lname" "$lasked" "$lsupplied"; exit $? ;;
+  --all)
+    n=0; mis=0; unk=0
+    for mf in "$LANES"/*.model; do
+      [ -f "$mf" ] || continue
+      n=$((n+1))
+      # NOT 'lane_verdict ... || true' followed by a separate 'case $?': the '|| true' resets $? to 0, so the
+      # counters below could never see a 1 or a 3 and the aggregate always exited 0 - a false clean in the
+      # aggregate, which is the one place the tool must not be more confident than its parts.
+      lane_verdict "$(basename "$mf" .model)"
+      case $? in 1) mis=$((mis+1)) ;; 3) unk=$((unk+1)) ;; esac
+    done
+    [ "$n" -gt 0 ] || { say "no lanes with a model pointer in $LANES"; exit 0; }
+    say "SUMMARY  $n lane(s): $mis with an established mismatch, $unk that could not be established"
+    # Precedence, stated once and the same as everywhere else: an ESTABLISHED substitution outranks a lane we
+    # could not read, because one is a fact and the other is a gap - and both are named above.
+    [ "$mis" -gt 0 ] && exit 1
+    [ "$unk" -gt 0 ] && exit 3
+    exit 0 ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,3 @@
+[
+  { "port": 8000, "name": "relay UI", "path": "/", "desc": "pi-chaos-relay: the Telegram bridge the hub coordinator talks through" }
+]

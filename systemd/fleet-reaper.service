@@ -1,0 +1,10 @@
+[Unit]
+Description=fleet reaper (kill runaway jobs, orphaned browsers, memory/CPU hogs)
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@NODEDIR@:@HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=180
+ExecStart=@NODE@ @HOME@/fleet/remote/reaper.mjs

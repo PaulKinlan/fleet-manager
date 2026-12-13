@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  syntax-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax checks (bash, python, node)
+        run: |
+          set -euo pipefail
+          for f in bin/*.py remote/*.py; do
+            [ -f "$f" ] || continue
+            python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "$f"
+          done
+          for f in bin/* remote/*.sh; do
+            [ -f "$f" ] || continue
+            case "$f" in *.py) continue ;; esac
+            head -c 2 "$f" | grep -q '#!' || { case "$f" in *.sh) ;; *) continue ;; esac; }
+            bash -n "$f"
+          done
+          for f in remote/*.mjs remote/runners/*.mjs fleetd/*.mjs watchdog/*.mjs inbox/*.mjs dashboard/*.mjs vmui/*.mjs sdk-host/*.mjs; do
+            [ -f "$f" ] || continue
+            node --check "$f"
+          done
+          tmp=$(mktemp /tmp/app-check-XXXXXX.mjs)
+          cp dashboard/app.js "$tmp"
+          node --check "$tmp"
+          rm -f "$tmp"
+
+      - name: Run core hermetic test suites
+        run: |
+          set -euo pipefail
+          for t in \
+            tests/lessons.test.sh \
+            tests/inbox-policy.test.sh \
+            tests/stage3.test.sh \
+            tests/identity-check.test.sh \
+            tests/model-policy.test.sh \
+            tests/pool-scale.test.sh \
+            tests/usage-archive.test.sh \
+            tests/usage-explorer.test.sh \
+            tests/prompt-injection.test.sh \
+            tests/dispatch.test.sh \
+            tests/beads-off.test.sh \
+            tests/fast-gate-map.test.sh \
+            tests/http-authz.test.sh \
+            tests/merge-queue.test.sh \
+            tests/hub-cmd.test.sh \
+            tests/workflow-blueprint.test.sh \
+            tests/agent-runners.test.sh \
+            tests/runner-host.test.sh \
+            tests/milestone-branch.test.sh \
+            tests/fleetd.test.sh \
+            tests/fleet-worker.test.sh; do
+            echo "== $t"
+            bash "$t"
+          done

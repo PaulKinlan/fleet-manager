@@ -1,0 +1,9 @@
+[Unit]
+Description=fleet dispatcher (FLEET_MODE=lean: keep issue lanes busy, spawn reviews, retire finished lanes)
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment=HOME=@HOME@
+TimeoutStartSec=15min
+ExecStart=/bin/bash -lc 'bash @HOME@/fleet/remote/dispatch.sh'

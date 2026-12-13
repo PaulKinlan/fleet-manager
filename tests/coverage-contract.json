@@ -1,0 +1,3 @@
+{
+  "remote/check-log-retention.py": "tests/check-log-retention.test.sh"
+}
